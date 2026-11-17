@@ -1,0 +1,102 @@
+export type UserRole = 'admin' | 'signer' | 'auditor';
+
+export interface User {
+  id: string;
+  name: string;
+  role: UserRole;
+  title: string;
+  department: string;
+  email: string;
+  phone: string;
+  avatar: string;
+  authorizedSealIds: string[]; // List of seal IDs this user is authorized to use
+  createdAt: string;
+}
+
+export type SealType = 'company' | 'contract' | 'finance' | 'legal' | 'personal' | 'custom';
+
+export interface Seal {
+  id: string;
+  name: string;
+  type: SealType;
+  imageUrl: string; // Base64 Data URL or SVG string
+  securityCode: string; // 13-16 digit official registration / anti-counterfeit code
+  ownerOrg: string;
+  isTransparent: boolean;
+  defaultWidth: number; // in pixels at 100% scale
+  defaultHeight: number;
+  authorizedUserIds: string[]; // User IDs allowed to use this seal
+  createdBy: string;
+  createdAt: string;
+  usageCount: number;
+  status: 'active' | 'suspended';
+}
+
+export type PagingSealEdge = 'right' | 'left';
+
+export interface PlacedStamp {
+  id: string;
+  sealId: string;
+  sealName: string;
+  sealType: SealType;
+  imageUrl: string;
+  x: number; // percentage or px on canvas
+  y: number;
+  width: number;
+  height: number;
+  rotation: number; // degrees -180 to 180
+  opacity: number; // 0.1 to 1.0
+  pageNumber: number;
+  placedByUserId: string;
+  placedByUserName: string;
+  placedAt: string;
+  verificationCode: string;
+  includeDateStamp?: boolean;
+  dateStampText?: string;
+  isSignature?: boolean;
+  pagingGroupId?: string;
+  pagingEdge?: PagingSealEdge;
+  pagingSliceIndex?: number;
+  pagingSliceTotal?: number;
+  pagingSliceStartRatio?: number;
+  pagingSliceEndRatio?: number;
+  pagingYRatio?: number;
+}
+
+export type DocumentStatus = 'draft' | 'pending' | 'signed' | 'archived';
+export type DocumentFileType = 'template' | 'docx' | 'pdf' | 'xlsx';
+
+export interface DocumentItem {
+  id: string;
+  title: string;
+  docNumber: string;
+  category: string;
+  fileType?: DocumentFileType;
+  fileName?: string;
+  content: string; // HTML formatted content
+  rawFileBase64?: string; // Stored Base64 for PDF or DOCX
+  binaryChunkCount?: number; // Number of Firestore chunks when binary exceeds single doc limit
+  hasExternalBinary?: boolean; // True when rawFileBase64 is stored in subcollection chunks / IndexedDB
+  pageCount: number;
+  status: DocumentStatus;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+  stamps: PlacedStamp[];
+  auditHash?: string;
+}
+
+export interface AuditRecord {
+  id: string;
+  docId: string;
+  docTitle: string;
+  action: 'create' | 'upload_seal' | 'authorize_user' | 'stamp_document' | 'verify_stamp' | 'export_document';
+  operatorId: string;
+  operatorName: string;
+  sealName?: string;
+  details: string;
+  timestamp: string;
+  ipAddress: string;
+  deviceInfo: string;
+  hash: string;
+}

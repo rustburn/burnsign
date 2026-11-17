@@ -1,0 +1,8 @@
+{
+  "name": "SignCraft 电子签章管理系统",
+  "description": "专业多用户电子印章管理与在线签署系统，支持管理员印章库、移动端触控盖章、手写签名及防伪审计。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

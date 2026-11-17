@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SignCraft 电子签章管理系统</title>
+    <meta name="description" content="专业多用户电子印章管理与在线签署系统，支持管理员印章库、移动端触控盖章、手写签名及防伪审计。" />
+    <meta property="og:title" content="SignCraft 电子签章管理系统" />
+    <meta property="og:description" content="专业多用户电子印章管理与在线签署系统，支持管理员印章库、移动端触控盖章、手写签名及防伪审计。" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      try {
+        window.__preloadedHealthPromise = fetch('/api/health')
+          .then(function (r) {
+            return r.ok ? r.json() : null;
+          })
+          .then(function (h) {
+            if (h && h.libreOfficeAvailable === false) {
+              window.__SIGNCRAFT_NO_PDF_ENGINE__ = true;
+            }
+            return h;
+          })
+          .catch(function () {
+            return null;
+          });
+
+        var curDoc = localStorage.getItem('signcraft_current_doc_id') || 'doc-benyun';
+        var sampleId =
+          curDoc === 'doc-001'
+            ? 'doc-001'
+            : curDoc === 'doc-benyun' || curDoc === 'doc-1794308633541'
+              ? 'doc-benyun'
+              : null;
+
+        if (sampleId) {
+          window.__preloadedSamplePdf = {
+            docId: sampleId,
+            promise: fetch('/api/sample-pdf/' + sampleId)
+              .then(function (r) {
+                if (r.status === 204 || r.headers.get('X-Pdf-Engine-Available') === 'false') {
+                  window.__SIGNCRAFT_NO_PDF_ENGINE__ = true;
+                  window.__preloadedSampleDocx = {
+                    docId: sampleId,
+                    promise: fetch('/api/sample-docx/' + sampleId)
+                      .then(function (dr) {
+                        return dr.ok ? dr.arrayBuffer() : null;
+                      })
+                      .catch(function () {
+                        return null;
+                      }),
+                  };
+                  return null;
+                }
+                if (!r.ok) return null;
+                window.__SIGNCRAFT_NO_PDF_ENGINE__ = false;
+                var engine = r.headers.get('X-Conversion-Engine') || 'libreoffice';
+                return r.arrayBuffer().then(function (buf) {
+                  return { bytes: new Uint8Array(buf), engine: engine };
+                });
+              })
+              .catch(function () {
+                return null;
+              }),
+          };
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

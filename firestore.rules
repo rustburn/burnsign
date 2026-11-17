@@ -1,0 +1,46 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper functions
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128;
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Users collection
+    match /users/{userId} {
+      allow read: if true;
+      allow write: if isValidId(userId);
+    }
+
+    // Seals collection
+    match /seals/{sealId} {
+      allow read: if true;
+      allow write: if isValidId(sealId);
+    }
+
+    // Documents collection
+    match /documents/{documentId} {
+      allow read: if true;
+      allow write: if isValidId(documentId);
+
+      // Binary chunks subcollection for large Word/PDF uploads
+      match /chunks/{chunkId} {
+        allow read: if true;
+        allow write: if isValidId(documentId) && isValidId(chunkId);
+      }
+    }
+
+    // Audit Records collection (append-only)
+    match /auditRecords/{recordId} {
+      allow read: if true;
+      allow create: if isValidId(recordId);
+      allow update, delete: if false;
+    }
+  }
+}

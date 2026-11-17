@@ -1,0 +1,122 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User account in the electronic signature system",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "signer", "auditor"] },
+        "title": { "type": "string" },
+        "department": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "phone": { "type": "string" },
+        "avatar": { "type": "string" },
+        "authorizedSealIds": { "type": "array" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["name", "role", "email"]
+    },
+    "Seal": {
+      "title": "Seal",
+      "description": "Official company electronic seals and stamps",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "type": { "type": "string", "enum": ["company", "contract", "finance", "legal", "personal", "custom"] },
+        "imageUrl": { "type": "string" },
+        "securityCode": { "type": "string" },
+        "ownerOrg": { "type": "string" },
+        "isTransparent": { "type": "boolean" },
+        "defaultWidth": { "type": "number" },
+        "defaultHeight": { "type": "number" },
+        "authorizedUserIds": { "type": "array" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "usageCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "suspended"] }
+      },
+      "required": ["name", "type", "imageUrl", "securityCode"]
+    },
+    "DocumentItem": {
+      "title": "DocumentItem",
+      "description": "Word or PDF contract document pending or completed signature",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "docNumber": { "type": "string" },
+        "category": { "type": "string" },
+        "fileType": { "type": "string", "enum": ["template", "docx", "pdf", "xlsx"] },
+        "fileName": { "type": "string" },
+        "content": { "type": "string" },
+        "rawFileBase64": { "type": "string" },
+        "binaryChunkCount": { "type": "number" },
+        "hasExternalBinary": { "type": "boolean" },
+        "pageCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "pending", "signed", "archived"] },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "stamps": { "type": "array" },
+        "auditHash": { "type": "string" }
+      },
+      "required": ["title", "docNumber", "status"]
+    },
+    "DocumentChunk": {
+      "title": "DocumentChunk",
+      "description": "Chunked Base64 binary segments for uploaded Word or PDF documents exceeding Firestore 1 MiB document limit",
+      "type": "object",
+      "properties": {
+        "docId": { "type": "string" },
+        "index": { "type": "number" },
+        "data": { "type": "string" }
+      },
+      "required": ["docId", "index", "data"]
+    },
+    "AuditRecord": {
+      "title": "AuditRecord",
+      "description": "Tamper-proof audit trail of seal creation, placement and document exports",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "docId": { "type": "string" },
+        "docTitle": { "type": "string" },
+        "action": { "type": "string", "enum": ["create", "upload_seal", "authorize_user", "stamp_document", "verify_stamp", "export_document"] },
+        "operatorId": { "type": "string" },
+        "operatorName": { "type": "string" },
+        "sealName": { "type": "string" },
+        "details": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "ipAddress": { "type": "string" },
+        "deviceInfo": { "type": "string" },
+        "hash": { "type": "string" }
+      },
+      "required": ["docId", "action", "operatorId", "timestamp", "hash"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles and authorized seal permissions"
+    },
+    "/seals/{sealId}": {
+      "schema": "Seal",
+      "description": "Seal repository managed by administrators"
+    },
+    "/documents/{documentId}": {
+      "schema": "DocumentItem",
+      "description": "Contract documents and their placed stamp records"
+    },
+    "/documents/{documentId}/chunks/{chunkId}": {
+      "schema": "DocumentChunk",
+      "description": "Chunked binary slices for large uploaded DOCX/PDF documents"
+    },
+    "/auditRecords/{recordId}": {
+      "schema": "AuditRecord",
+      "description": "Immutable audit verification records"
+    }
+  }
+}
