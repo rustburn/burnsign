@@ -17,13 +17,15 @@ export const AuditCertificateModal: React.FC<AuditCertificateModalProps> = ({
   currentUser,
   onDownloadDocument,
 }) => {
-  if (!isOpen) return null;
+  if (!isOpen || !document) return null;
 
   const handlePrint = () => {
     window.print();
   };
 
   const hash = document.auditHash || '9f8b2c4e1a0d7f6e5b4c3a2109876543';
+  const docStamps = Array.isArray(document.stamps) ? document.stamps : [];
+  const certCode = (document.id || 'DOC').toUpperCase();
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs overflow-y-auto">
@@ -63,7 +65,7 @@ export const AuditCertificateModal: React.FC<AuditCertificateModalProps> = ({
                 电子合同真实有效性与防篡改存证报告
               </h1>
               <p className="text-[11px] text-gray-400 font-mono mt-1">
-                存证唯一编号：CERT-{document.id.toUpperCase()}-{Date.now().toString().slice(-6)}
+                存证唯一编号：CERT-{certCode}-{Date.now().toString().slice(-6)}
               </p>
             </div>
 
@@ -138,15 +140,15 @@ export const AuditCertificateModal: React.FC<AuditCertificateModalProps> = ({
               <div>
                 <h4 className="font-bold text-gray-900 mb-2 flex items-center gap-1.5">
                   <FileCheck className="w-4 h-4 text-red-600" />
-                  已加盖电子印章与手写签名记录 ({document.stamps.length} 项)
+                  已加盖电子印章与手写签名记录 ({docStamps.length} 项)
                 </h4>
-                {document.stamps.length === 0 ? (
+                {docStamps.length === 0 ? (
                   <p className="text-gray-400 italic text-[11px]">该文档尚未落印</p>
                 ) : (
                   <div className="space-y-2">
-                    {document.stamps.map((stamp, i) => (
+                    {docStamps.map((stamp, i) => (
                       <div
-                        key={stamp.id}
+                        key={stamp.id || `cert-stamp-${i}`}
                         className="p-2.5 rounded-lg border border-gray-200 bg-white flex items-center justify-between text-xs"
                       >
                         <div className="flex items-center gap-3">
@@ -154,13 +156,13 @@ export const AuditCertificateModal: React.FC<AuditCertificateModalProps> = ({
                             {i + 1}
                           </span>
                           <div>
-                            <p className="font-bold text-gray-900">{stamp.sealName}</p>
+                            <p className="font-bold text-gray-900">{stamp.sealName || '电子印章'}</p>
                             <p className="text-[10px] text-gray-500 font-mono">
-                              防伪串码：{stamp.verificationCode} · 经办人：{stamp.placedByUserName}
+                              防伪串码：{stamp.verificationCode || '-'} · 经办人：{stamp.placedByUserName || '-'}
                             </p>
                           </div>
                         </div>
-                        <span className="text-[10px] text-gray-400 font-mono">{stamp.placedAt}</span>
+                        <span className="text-[10px] text-gray-400 font-mono">{stamp.placedAt || ''}</span>
                       </div>
                     ))}
                   </div>

@@ -3,6 +3,7 @@ import { Seal, User } from '../types/index.ts';
 import { Shield, Upload, Sparkles, Plus, Check, Clock, Eye, AlertTriangle, Users } from './Icons.tsx';
 import { SealUploadModal } from './SealUploadModal.tsx';
 import { SealGeneratorModal } from './SealGeneratorModal.tsx';
+import { CloudSyncBanner } from './CloudSyncBanner.tsx';
 import { processSealImageDetailed } from '../utils/imageProcessing.ts';
 import { pxToMm } from '../utils/sealSizeCore.ts';
 
@@ -13,6 +14,10 @@ interface SealManagementViewProps {
   onAddSeal: (seal: Omit<Seal, 'id' | 'createdAt' | 'usageCount'>) => void;
   onUpdateSeal: (seal: Seal) => void;
   onDeleteSeal: (sealId: string) => void;
+  isCloudSynced?: boolean;
+  pendingSyncSealIds?: string[];
+  onRetryCloudSync?: () => Promise<void>;
+  isSyncingCloud?: boolean;
 }
 
 export const SealManagementView: React.FC<SealManagementViewProps> = ({
@@ -22,6 +27,10 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
   onAddSeal,
   onUpdateSeal,
   onDeleteSeal,
+  isCloudSynced = true,
+  pendingSyncSealIds = [],
+  onRetryCloudSync,
+  isSyncingCloud = false,
 }) => {
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [isGeneratorModalOpen, setIsGeneratorModalOpen] = useState(false);
@@ -39,10 +48,17 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
     });
   };
 
+  const safeSeals = Array.isArray(seals) ? seals : [];
+  const safeUsers = Array.isArray(users) ? users : [];
+  const currentUserSealIds = Array.isArray(currentUser?.authorizedSealIds)
+    ? currentUser.authorizedSealIds
+    : [];
+
   const handleToggleUserAuth = (seal: Seal, userId: string) => {
-    const nextAuth = seal.authorizedUserIds.includes(userId)
-      ? seal.authorizedUserIds.filter(id => id !== userId)
-      : [...seal.authorizedUserIds, userId];
+    const existingAuth = Array.isArray(seal.authorizedUserIds) ? seal.authorizedUserIds : [];
+    const nextAuth = existingAuth.includes(userId)
+      ? existingAuth.filter(id => id !== userId)
+      : [...existingAuth, userId];
     onUpdateSeal({
       ...seal,
       authorizedUserIds: nextAuth,
@@ -120,14 +136,28 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
         )}
       </div>
 
+      {/* Sync Pending / Server Reconnect Banner */}
+      <CloudSyncBanner
+        entityLabel="印章"
+        pendingCount={pendingSyncSealIds.length}
+        isCloudSynced={isCloudSynced}
+        isSyncingCloud={isSyncingCloud}
+        onRetryCloudSync={onRetryCloudSync}
+        pendingTitle={`当前有 ${pendingSyncSealIds.length} 枚印章变更尚未写入 SQLite 服务端`}
+        retryButtonLabel="立即同步印章"
+        syncingButtonLabel="正在同步印章..."
+      />
+
       {/* Seals Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {seals.map((seal) => {
+        {safeSeals.map((seal) => {
+          const sealAuthUserIds = Array.isArray(seal.authorizedUserIds) ? seal.authorizedUserIds : [];
           const isUserAuthorized =
             isAdmin ||
-            seal.authorizedUserIds.includes(currentUser.id) ||
-            currentUser.authorizedSealIds.includes(seal.id);
+            sealAuthUserIds.includes(currentUser.id) ||
+            currentUserSealIds.includes(seal.id);
           const isEditingAuth = editingAuthSealId === seal.id;
+          const isPendingCloudSync = pendingSyncSealIds.includes(seal.id);
 
           return (
             <div
@@ -150,15 +180,22 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
                     </p>
                   </div>
 
-                  <span
-                    className={`px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                      seal.status === 'active'
-                        ? 'bg-green-50 text-green-700 border border-green-200'
-                        : 'bg-red-50 text-red-700 border border-red-200'
-                    }`}
-                  >
-                    {seal.status === 'active' ? '正常受控' : '已停用'}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isPendingCloudSync && (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                        待写入服务端
+                      </span>
+                    )}
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                        seal.status === 'active'
+                          ? 'bg-green-50 text-green-700 border border-green-200'
+                          : 'bg-red-50 text-red-700 border border-red-200'
+                      }`}
+                    >
+                      {seal.status === 'active' ? '正常受控' : '已停用'}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Seal Visual Box with simulated paper background */}
@@ -207,7 +244,7 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
                   <div className="flex items-center justify-between py-1">
                     <span className="text-gray-500">已授权员工：</span>
                     <span className="text-gray-700 font-semibold">
-                      {seal.authorizedUserIds.length} 位用户
+                      {sealAuthUserIds.length} 位用户
                     </span>
                   </div>
                 </div>
@@ -220,8 +257,8 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
                       修改授权人员名单：
                     </p>
                     <div className="max-h-32 overflow-y-auto space-y-1">
-                      {users.map((u) => {
-                        const isAuth = seal.authorizedUserIds.includes(u.id);
+                      {safeUsers.map((u) => {
+                        const isAuth = sealAuthUserIds.includes(u.id);
                         return (
                           <label
                             key={u.id}
@@ -263,7 +300,9 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
                     </button>
 
                     <div className="flex items-center gap-1.5 flex-wrap justify-end">
-                      {!seal.imageUrl.startsWith('data:image/svg+xml') && (
+                      {seal.imageUrl &&
+                        !seal.imageUrl.startsWith('data:image/svg+xml') &&
+                        !seal.imageUrl.toLowerCase().split('?')[0].endsWith('.svg') && (
                         <button
                           type="button"
                           onClick={() => handleQuickTransparentizeSeal(seal)}

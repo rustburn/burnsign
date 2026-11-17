@@ -275,7 +275,7 @@ export const SealGeneratorModal: React.FC<SealGeneratorModalProps> = ({
               <span className="text-[11px] text-gray-500">已授权 {authorizedUserIds.length} 位</span>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {allUsers.map((user) => {
+              {(Array.isArray(allUsers) ? allUsers : []).map((user) => {
                 const isAuth = authorizedUserIds.includes(user.id);
                 return (
                   <button

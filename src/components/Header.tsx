@@ -9,6 +9,9 @@ interface HeaderProps {
   isMobilePreview: boolean;
   onToggleMobilePreview: () => void;
   isCloudSynced?: boolean;
+  pendingSyncCount?: number;
+  isSyncingCloud?: boolean;
+  onRetryAllCloudSync?: () => Promise<void>;
   onLogout: () => void;
   onOpenChangePassword: () => void;
 }
@@ -20,6 +23,9 @@ export const Header: React.FC<HeaderProps> = ({
   isMobilePreview,
   onToggleMobilePreview,
   isCloudSynced = true,
+  pendingSyncCount = 0,
+  isSyncingCloud = false,
+  onRetryAllCloudSync,
   onLogout,
   onOpenChangePassword,
 }) => {
@@ -49,19 +55,30 @@ export const Header: React.FC<HeaderProps> = ({
               <div className="flex items-center gap-2">
                 <span className="font-bold text-lg text-gray-900 tracking-tight">SignCraft</span>
                 <span className="text-xs px-2 py-0.5 rounded-full bg-red-50 text-red-600 font-medium border border-red-100">电子签章</span>
-                {isCloudSynced ? (
+                {isCloudSynced && pendingSyncCount === 0 ? (
                   <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span>Firestore 云端同步</span>
+                    <span>SQLite · 文件直存</span>
                   </span>
                 ) : (
-                  <span
-                    className="hidden sm:inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full"
-                    title="今日云端写入额度已达上限，当前操作已安全保存至本地缓存，次日自动恢复云端同步"
+                  <button
+                    type="button"
+                    disabled={isSyncingCloud || !onRetryAllCloudSync}
+                    onClick={() => {
+                      if (onRetryAllCloudSync) void onRetryAllCloudSync();
+                    }}
+                    className="hidden sm:inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2.5 py-0.5 rounded-full transition-colors disabled:opacity-60"
+                    title="点击重新连接 SQLite 服务端并提交待同步变更"
                   >
                     <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
-                    <span>本地缓存模式</span>
-                  </span>
+                    <span>
+                      {isSyncingCloud
+                        ? '正在同步服务端...'
+                        : pendingSyncCount > 0
+                          ? `待写入服务端 (${pendingSyncCount}) · 点击同步`
+                          : '服务端暂未连接 · 点击重连'}
+                    </span>
+                  </button>
                 )}
               </div>
               <p className="text-[11px] text-gray-500 hidden sm:block">多用户安全印章管理与在线签署存证平台</p>

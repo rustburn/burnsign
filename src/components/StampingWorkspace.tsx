@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState, useRef, useEffect } from 'react';
+import React, { Suspense, useState, useRef, useEffect } from 'react';
 import {
   DocumentItem,
   Seal,
@@ -70,11 +70,16 @@ import {
   type PdfConversionEngineId,
 } from '../utils/nativePdfEngine.ts';
 
-const SignaturePadModal = lazy(() =>
-  import('./SignaturePadModal.tsx').then((m) => ({ default: m.SignaturePadModal }))
+import { lazyWithRetry } from '../utils/lazyWithRetry.ts';
+import { ErrorBoundary } from './ErrorBoundary.tsx';
+
+const SignaturePadModal = lazyWithRetry(
+  () => import('./SignaturePadModal.tsx').then((m) => ({ default: m.SignaturePadModal })),
+  '手写签名板'
 );
-const AuditCertificateModal = lazy(() =>
-  import('./AuditCertificateModal.tsx').then((m) => ({ default: m.AuditCertificateModal }))
+const AuditCertificateModal = lazyWithRetry(
+  () => import('./AuditCertificateModal.tsx').then((m) => ({ default: m.AuditCertificateModal })),
+  '防伪存证报告'
 );
 
 let cachedEngineHealthPromise: Promise<EngineHealthPayload | null> | null = null;
@@ -173,8 +178,12 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
   }, []);
   const isMobileMode = Boolean(isMobilePreview || isCompactViewport);
 
-  const currentDoc = documents.find((d) => d.id === currentDocId) || documents[0];
-  const [stamps, setStamps] = useState<PlacedStamp[]>(currentDoc ? currentDoc.stamps : []);
+  const safeDocuments = Array.isArray(documents) ? documents : [];
+  const safeAllSeals = Array.isArray(allSeals) ? allSeals : [];
+  const currentDoc = safeDocuments.find((d) => d.id === currentDocId) || safeDocuments[0];
+  const [stamps, setStamps] = useState<PlacedStamp[]>(
+    currentDoc && Array.isArray(currentDoc.stamps) ? currentDoc.stamps : []
+  );
   const stampsRef = useRef<PlacedStamp[]>(stamps);
   stampsRef.current = stamps;
   const [selectedStampId, setSelectedStampId] = useState<string | null>(null);
@@ -303,6 +312,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
     }
 
     const renderDocument = async () => {
+      try {
       const resolvedType = inferDocumentFileType(
         currentDoc.fileType,
         currentDoc.fileName || currentDoc.title
@@ -745,6 +755,17 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
           setIsPdfConverting(false);
         }
       }
+      } catch (outerErr) {
+        console.warn('Document rendering fell back to safe HTML mode:', outerErr);
+        if (!isCancelled) {
+          renderedDocKeyRef.current = '';
+          setActivePdfBytes(null);
+          setPdfPageBoxes([]);
+          setPdfTextAnchors([]);
+          setIsNativeDocxRendered(false);
+          setIsPdfConverting(false);
+        }
+      }
     };
 
     renderDocument();
@@ -755,7 +776,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
   }, [currentDoc?.id, currentDoc?.rawFileBase64, currentDoc?.title]);
 
   const resolveStampImageUrl = (stamp: PlacedStamp): string =>
-    stamp.imageUrl || allSeals.find((sl) => sl.id === stamp.sealId)?.imageUrl || '';
+    stamp.imageUrl || safeAllSeals.find((sl) => sl.id === stamp.sealId)?.imageUrl || '';
 
   // Sync stamps whenever active document ID changes
   useEffect(() => {
@@ -812,7 +833,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
   }, [selectedStampId]);
 
   // Get seals available to this user based on permissions
-  const availableSeals = getUserAvailableSeals(currentUser, allSeals);
+  const availableSeals = getUserAvailableSeals(currentUser, safeAllSeals);
 
   const defaultPagingSeal =
     availableSeals.find((s) => s.id === selectedPagingSealId) ||
@@ -1794,6 +1815,20 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
     }
   };
 
+  if (!currentDoc) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[60vh] bg-white rounded-2xl border border-gray-200 p-8 text-center shadow-xs">
+        <div className="w-12 h-12 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center mb-3">
+          <FileText className="w-6 h-6" />
+        </div>
+        <h2 className="text-base font-bold text-gray-900">暂无可盖章的合同文档</h2>
+        <p className="text-xs text-gray-500 mt-1 max-w-md">
+          当前文档列表为空或文档正在从云端同步，请前往「合同文档」中心上传或新建合同文件。
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col h-[calc(100vh-4.5rem)] relative overflow-hidden bg-gray-100">
       {/* Toast Notification (placed cleanly above mobile floating bar / at bottom on desktop) */}
@@ -1825,11 +1860,11 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
                 onChange={(e) => onSelectDoc(e.target.value)}
                 className="font-bold text-xs sm:text-sm text-gray-900 bg-transparent hover:bg-gray-50 border-0 focus:ring-1 focus:ring-red-500 rounded px-1 py-0.5 min-w-0 flex-1 sm:flex-initial max-w-full sm:max-w-[230px] xl:max-w-[300px] truncate cursor-pointer"
               >
-                {documents.map((d) => {
-                  const ft = inferDocumentFileType(d.fileType, d.fileName || d.title).toUpperCase();
+                {safeDocuments.map((d) => {
+                  const ft = inferDocumentFileType(d.fileType, d.fileName || d.title || '').toUpperCase();
                   return (
                     <option key={d.id} value={d.id}>
-                      {d.title} ({ft})
+                      {d.title || '未命名文档'} ({ft})
                     </option>
                   );
                 })}
@@ -2446,7 +2481,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
                 } ${
                   currentDoc?.fileType === 'pdf' ? 'pdf-document-mode' : 'docx-document-mode'
                 }`}
-                dangerouslySetInnerHTML={{ __html: formatWordDocumentHtml(currentDoc.content) }}
+                dangerouslySetInnerHTML={{ __html: formatWordDocumentHtml(currentDoc.content || '') }}
               />
             )}
 
@@ -3122,27 +3157,39 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
 
       {/* Signature Pad Modal (lazy loaded when opened) */}
       {isSignatureModalOpen && (
-        <Suspense fallback={null}>
-          <SignaturePadModal
-            isOpen={isSignatureModalOpen}
-            onClose={() => setIsSignatureModalOpen(false)}
-            onSaveSignature={handlePlaceSignature}
-            userName={currentUser.name}
-          />
-        </Suspense>
+        <ErrorBoundary
+          scopeLabel="手写签名板"
+          onResetToSafe={() => setIsSignatureModalOpen(false)}
+          safeActionLabel="关闭弹窗"
+        >
+          <Suspense fallback={null}>
+            <SignaturePadModal
+              isOpen={isSignatureModalOpen}
+              onClose={() => setIsSignatureModalOpen(false)}
+              onSaveSignature={handlePlaceSignature}
+              userName={currentUser.name}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Audit Certificate Modal (lazy loaded when opened) */}
       {isCertificateModalOpen && (
-        <Suspense fallback={null}>
-          <AuditCertificateModal
-            isOpen={isCertificateModalOpen}
-            onClose={() => setIsCertificateModalOpen(false)}
-            document={currentDoc}
-            currentUser={currentUser}
-            onDownloadDocument={() => handleExportDocument('pdf')}
-          />
-        </Suspense>
+        <ErrorBoundary
+          scopeLabel="防伪存证报告"
+          onResetToSafe={() => setIsCertificateModalOpen(false)}
+          safeActionLabel="关闭弹窗"
+        >
+          <Suspense fallback={null}>
+            <AuditCertificateModal
+              isOpen={isCertificateModalOpen}
+              onClose={() => setIsCertificateModalOpen(false)}
+              document={currentDoc}
+              currentUser={currentUser}
+              onDownloadDocument={() => handleExportDocument('pdf')}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );

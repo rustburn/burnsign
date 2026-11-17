@@ -23,6 +23,11 @@ import {
   buildStandardCloudContractDocx,
 } from './src/utils/sampleDocxBuilder.ts';
 import { preprocessXlsxForPdfConversion } from './src/utils/excelPdfPreprocessor.ts';
+import {
+  getContentTypeForFile,
+  resolveSafeFileInFolder,
+  SignCraftSqliteStore,
+} from './src/server/sqliteStore.ts';
 
 const EXCEL_LAYOUT_CACHE_VERSION = 'v2';
 
@@ -564,11 +569,14 @@ function rememberInMemoryCache(
 
 async function startServer() {
   const app = express();
+  const store = new SignCraftSqliteStore();
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const pipeline = await getCurrentEnginePipeline();
     res.json({
       ok: true,
+      storageEngine: 'sqlite',
+      storage: store.getStatus(),
       libreOfficeAvailable: pipeline.availableEngines.length > 0,
       calcAvailable: Boolean(pipeline.nativeEngineAvailable || pipeline.hasCalc),
       nativeEngineAvailable: pipeline.nativeEngineAvailable,
@@ -581,6 +589,255 @@ async function startServer() {
         libreoffice: pipeline.availability.hasLibreOffice,
       },
     });
+  });
+
+  // Static folder serving for uploaded seals and documents (strictly outside SQLite)
+  app.get('/api/files/seals/:filename', async (req: Request, res: Response) => {
+    const filePath = resolveSafeFileInFolder(store.paths.sealsDir, req.params.filename);
+    if (!filePath) {
+      res.status(400).json({ error: 'INVALID_FILENAME' });
+      return;
+    }
+    try {
+      const buf = await fs.readFile(filePath);
+      res.setHeader('Content-Type', getContentTypeForFile(filePath));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(buf);
+    } catch {
+      res.status(404).json({ error: 'FILE_NOT_FOUND' });
+    }
+  });
+
+  app.get('/api/files/documents/:filename', async (req: Request, res: Response) => {
+    const filePath = resolveSafeFileInFolder(store.paths.documentsDir, req.params.filename);
+    if (!filePath) {
+      res.status(400).json({ error: 'INVALID_FILENAME' });
+      return;
+    }
+    try {
+      const buf = await fs.readFile(filePath);
+      res.setHeader('Content-Type', getContentTypeForFile(filePath));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(buf);
+    } catch {
+      res.status(404).json({ error: 'FILE_NOT_FOUND' });
+    }
+  });
+
+  // SQLite REST API (metadata + auth + audit in SQLite; files on disk folders)
+  const dbJsonParser = express.json({ limit: '75mb' });
+
+  app.get('/api/db/storage/status', (_req: Request, res: Response) => {
+    res.json({ ok: true, ...store.getStatus() });
+  });
+
+  app.get('/api/db/bootstrap', (_req: Request, res: Response) => {
+    try {
+      res.json({
+        users: store.listUsers(),
+        seals: store.listSeals(),
+        documents: store.listDocuments(),
+        auditRecords: store.listAuditRecords(250),
+        storage: {
+          engine: 'sqlite',
+          dbPath: store.paths.dbPath,
+          documentsDir: store.paths.documentsDir,
+          sealsDir: store.paths.sealsDir,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: 'BOOTSTRAP_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.get('/api/db/users', (_req: Request, res: Response) => {
+    try {
+      res.json({ users: store.listUsers() });
+    } catch (err) {
+      res.status(500).json({ error: 'USERS_LIST_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.post('/api/db/auth/login', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const { account = '', password = '' } = (req.body || {}) as {
+        account?: string;
+        password?: string;
+      };
+      const result = store.authenticate(String(account), String(password));
+      if (!result.ok) {
+        res.status(401).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, message: (err as Error).message });
+    }
+  });
+
+  app.post('/api/db/auth/change-password', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const {
+        userId = '',
+        currentPassword = '',
+        newPassword = '',
+        confirmPassword = '',
+      } = (req.body || {}) as {
+        userId?: string;
+        currentPassword?: string;
+        newPassword?: string;
+        confirmPassword?: string;
+      };
+      const result = store.changeOwnPassword(
+        String(userId),
+        String(currentPassword),
+        String(newPassword),
+        String(confirmPassword)
+      );
+      if (!result.valid) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ valid: false, error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/db/users/:id', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const payload = { ...(req.body || {}), id: req.params.id };
+      const user = store.upsertUser(payload);
+      res.json({ user });
+    } catch (err) {
+      res.status(400).json({ error: 'USER_SAVE_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.post('/api/db/users/:id/reset-password', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const { newPassword = '' } = (req.body || {}) as { newPassword?: string };
+      const result = store.resetUserPassword(req.params.id, String(newPassword));
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/db/users/:id', (req: Request, res: Response) => {
+    try {
+      const deleted = store.deleteUser(req.params.id);
+      res.json({ ok: deleted });
+    } catch (err) {
+      res.status(500).json({ error: 'USER_DELETE_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.get('/api/db/seals', (_req: Request, res: Response) => {
+    try {
+      res.json({ seals: store.listSeals() });
+    } catch (err) {
+      res.status(500).json({ error: 'SEALS_LIST_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.put('/api/db/seals/:id', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const payload = { ...(req.body || {}), id: req.params.id };
+      const seal = store.upsertSeal(payload);
+      res.json({ seal });
+    } catch (err) {
+      res.status(400).json({ error: 'SEAL_SAVE_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/db/seals/:id', (req: Request, res: Response) => {
+    try {
+      const deleted = store.deleteSeal(req.params.id);
+      res.json({ ok: deleted });
+    } catch (err) {
+      res.status(500).json({ error: 'SEAL_DELETE_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.get('/api/db/documents', (_req: Request, res: Response) => {
+    try {
+      res.json({ documents: store.listDocuments() });
+    } catch (err) {
+      res.status(500).json({ error: 'DOCUMENTS_LIST_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.put('/api/db/documents/:id', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const payload = { ...(req.body || {}), id: req.params.id };
+      const document = store.upsertDocument(payload);
+      res.json({ document });
+    } catch (err) {
+      res.status(400).json({ error: 'DOCUMENT_SAVE_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.patch('/api/db/documents/:id/stamps', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const {
+        stamps = [],
+        status = 'pending',
+        auditHash = '',
+        updatedAt,
+      } = (req.body || {}) as {
+        stamps?: unknown[];
+        status?: 'draft' | 'pending' | 'signed' | 'archived';
+        auditHash?: string;
+        updatedAt?: string;
+      };
+      const updated = store.updateDocumentStamps(
+        req.params.id,
+        Array.isArray(stamps) ? (stamps as never[]) : [],
+        status,
+        String(auditHash || ''),
+        updatedAt
+      );
+      if (!updated) {
+        res.status(404).json({ error: 'DOCUMENT_NOT_FOUND' });
+        return;
+      }
+      res.json({ document: updated });
+    } catch (err) {
+      res.status(400).json({ error: 'STAMPS_UPDATE_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/db/documents/:id', (req: Request, res: Response) => {
+    try {
+      const deleted = store.deleteDocument(req.params.id);
+      res.json({ ok: deleted });
+    } catch (err) {
+      res.status(500).json({ error: 'DOCUMENT_DELETE_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.get('/api/db/audit-records', (_req: Request, res: Response) => {
+    try {
+      res.json({ auditRecords: store.listAuditRecords(250) });
+    } catch (err) {
+      res.status(500).json({ error: 'AUDIT_LIST_FAILED', message: (err as Error).message });
+    }
+  });
+
+  app.post('/api/db/audit-records', dbJsonParser, (req: Request, res: Response) => {
+    try {
+      const auditRecord = store.addAuditRecord(req.body || {});
+      res.json({ auditRecord });
+    } catch (err) {
+      res.status(400).json({ error: 'AUDIT_CREATE_FAILED', message: (err as Error).message });
+    }
   });
 
   const officeRawParser = express.raw({
@@ -779,6 +1036,9 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SignCraft server running at http://localhost:${PORT}`);
+    console.log(`[Storage] SQLite DB: ${store.paths.dbPath}`);
+    console.log(`[Storage] Documents Folder: ${store.paths.documentsDir}`);
+    console.log(`[Storage] Seals Folder: ${store.paths.sealsDir}`);
     // Pre-warm default sample agreement PDFs + PDF.js worker cache in background
     void (async () => {
       try {

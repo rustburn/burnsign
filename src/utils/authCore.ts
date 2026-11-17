@@ -151,18 +151,33 @@ export function ensureBootstrapUsers(rawUsers: User[]): {
   adminUser: User;
 } {
   let changed = false;
-  const list: User[] = (Array.isArray(rawUsers) ? rawUsers : []).map((u) => {
-    const normalizedUsername = (u.username || u.name || '').trim();
-    const normalizedStatus = u.status || 'active';
-    if (u.username !== normalizedUsername || u.status !== normalizedStatus) {
-      changed = true;
-    }
-    return {
-      ...u,
-      username: normalizedUsername,
-      status: normalizedStatus,
-    };
-  });
+  const list: User[] = (Array.isArray(rawUsers) ? rawUsers : [])
+    .filter((u): u is User => Boolean(u && typeof u === 'object' && u.id))
+    .map((u) => {
+      const normalizedUsername = (u.username || u.name || '').trim();
+      const normalizedStatus = u.status || 'active';
+      const normalizedSealIds = Array.isArray(u.authorizedSealIds)
+        ? u.authorizedSealIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : [];
+      if (
+        u.username !== normalizedUsername ||
+        u.status !== normalizedStatus ||
+        !Array.isArray(u.authorizedSealIds)
+      ) {
+        changed = true;
+      }
+      return {
+        ...u,
+        name: (u.name || normalizedUsername || '未命名用户').trim(),
+        username: normalizedUsername,
+        role: u.role === 'admin' || u.role === 'signer' || u.role === 'auditor' ? u.role : 'signer',
+        status: normalizedStatus,
+        department: u.department || '业务部',
+        title: u.title || '',
+        avatar: u.avatar || '🧑‍💼',
+        authorizedSealIds: normalizedSealIds,
+      };
+    });
 
   // 1. Check if '黄微' already exists
   const huangWeiIdx = list.findIndex(
@@ -378,6 +393,46 @@ export interface PendingUserSyncState {
   deletes: string[];
 }
 
+export function sanitizeUserForFirestore(user: User): User {
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(user)) {
+    if (value !== undefined) {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized as unknown as User;
+}
+
+export function reconcilePendingUserSyncWithCloud(
+  cloudUsers: User[],
+  pending: PendingUserSyncState
+): PendingUserSyncState {
+  const cloudById = new Map(cloudUsers.map((u) => [u.id, u]));
+  const nextUpserts: Record<string, User> = {};
+
+  for (const [id, pendingUser] of Object.entries(pending.upserts || {})) {
+    const cloudUser = cloudById.get(id);
+    const alreadySynced =
+      cloudUser &&
+      (cloudUser.username || cloudUser.name) === (pendingUser.username || pendingUser.name) &&
+      cloudUser.passwordHash === pendingUser.passwordHash &&
+      (cloudUser.status || 'active') === (pendingUser.status || 'active') &&
+      cloudUser.role === pendingUser.role &&
+      cloudUser.name === pendingUser.name &&
+      [...(cloudUser.authorizedSealIds || [])].sort().join(',') ===
+        [...(pendingUser.authorizedSealIds || [])].sort().join(',');
+    if (!alreadySynced) {
+      nextUpserts[id] = pendingUser;
+    }
+  }
+
+  const nextDeletes = (pending.deletes || []).filter((id) => cloudById.has(id));
+  return {
+    upserts: nextUpserts,
+    deletes: nextDeletes,
+  };
+}
+
 export function mergeCloudAndLocalUsers(
   cloudUsers: User[],
   localUsers: User[],
@@ -392,22 +447,33 @@ export function mergeCloudAndLocalUsers(
     if (deletedSet.has(cloudUser.id)) continue;
     const pendingOverride = pendingUpserts[cloudUser.id];
     if (pendingOverride) {
-      mergedMap.set(cloudUser.id, pendingOverride);
+      mergedMap.set(cloudUser.id, sanitizeUserForFirestore(pendingOverride));
       continue;
     }
     const localUser = localById.get(cloudUser.id);
-    // Preserve credential fields if cloud record lacks passwordHash/username
-    mergedMap.set(cloudUser.id, {
+    const resolvedPasswordHash = cloudUser.passwordHash || localUser?.passwordHash;
+    const resolvedLastLoginAt = cloudUser.lastLoginAt || localUser?.lastLoginAt;
+    const resolvedSealIds = Array.isArray(cloudUser.authorizedSealIds)
+      ? cloudUser.authorizedSealIds
+      : Array.isArray(localUser?.authorizedSealIds)
+        ? localUser.authorizedSealIds
+        : [];
+    // Preserve credential fields if cloud record lacks passwordHash/username without introducing undefined keys
+    const mergedUser: User = {
       ...cloudUser,
+      name: cloudUser.name || cloudUser.username || localUser?.name || '未命名用户',
       username: cloudUser.username || localUser?.username || cloudUser.name,
-      passwordHash: cloudUser.passwordHash || localUser?.passwordHash,
       status: cloudUser.status || localUser?.status || 'active',
-    });
+      authorizedSealIds: resolvedSealIds,
+      ...(resolvedPasswordHash ? { passwordHash: resolvedPasswordHash } : {}),
+      ...(resolvedLastLoginAt ? { lastLoginAt: resolvedLastLoginAt } : {}),
+    };
+    mergedMap.set(cloudUser.id, sanitizeUserForFirestore(mergedUser));
   }
 
   for (const [id, pendingUser] of Object.entries(pendingUpserts)) {
     if (!deletedSet.has(id) && !mergedMap.has(id)) {
-      mergedMap.set(id, pendingUser);
+      mergedMap.set(id, sanitizeUserForFirestore(pendingUser));
     }
   }
 

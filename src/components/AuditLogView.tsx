@@ -28,6 +28,10 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
     }
   };
 
+  const safeLogs = Array.isArray(logs)
+    ? logs.filter((item): item is AuditRecord => Boolean(item && typeof item === 'object'))
+    : [];
+
   return (
     <div className="space-y-6">
       <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -65,32 +69,32 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100 text-gray-700">
-              {logs.map((log) => (
-                <tr key={log.id} className="hover:bg-gray-50/80 transition-colors">
+              {safeLogs.map((log, idx) => (
+                <tr key={log.id || `audit-row-${idx}`} className="hover:bg-gray-50/80 transition-colors">
                   <td className="p-3.5 font-mono text-gray-500 whitespace-nowrap">
-                    {log.timestamp}
+                    {log.timestamp || '-'}
                   </td>
                   <td className="p-3.5 font-medium text-gray-900 max-w-[200px] truncate">
-                    {log.docTitle}
+                    {log.docTitle || '系统记录'}
                   </td>
                   <td className="p-3.5 whitespace-nowrap">
                     {getActionBadge(log.action)}
                   </td>
                   <td className="p-3.5 font-bold text-gray-800 whitespace-nowrap">
-                    {log.operatorName}
+                    {log.operatorName || '-'}
                   </td>
                   <td className="p-3.5 text-gray-600 max-w-[240px]">
-                    {log.details}
+                    {log.details || ''}
                   </td>
                   <td className="p-3.5 text-gray-500 whitespace-nowrap">
                     <div className="flex items-center gap-1 font-mono text-[11px]">
-                      <span>{log.ipAddress}</span>
+                      <span>{log.ipAddress || '-'}</span>
                       <span className="text-gray-300">·</span>
-                      <span className="text-[10px] text-gray-400">{log.deviceInfo}</span>
+                      <span className="text-[10px] text-gray-400">{log.deviceInfo || 'Web'}</span>
                     </div>
                   </td>
                   <td className="p-3.5 font-mono text-[11px] text-red-700 max-w-[120px] truncate select-all">
-                    {log.hash}
+                    {log.hash || '-'}
                   </td>
                 </tr>
               ))}

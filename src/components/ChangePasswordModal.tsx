@@ -9,7 +9,10 @@ interface ChangePasswordModalProps {
     currentPassword: string,
     newPassword: string,
     confirmPassword: string
-  ) => { valid: true } | { valid: false; error: string };
+  ) =>
+    | { valid: true }
+    | { valid: false; error: string }
+    | Promise<{ valid: true } | { valid: false; error: string }>;
 }
 
 export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
@@ -35,9 +38,9 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
     onClose();
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = onSubmitChangePassword(currentPassword, newPassword, confirmPassword);
+    const res = await onSubmitChangePassword(currentPassword, newPassword, confirmPassword);
     if (!res.valid) {
       setError(res.error);
       return;

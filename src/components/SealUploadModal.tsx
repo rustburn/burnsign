@@ -819,7 +819,7 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
               <span className="text-[11px] text-gray-500">已授权 {authorizedUserIds.length} 人</span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-36 overflow-y-auto p-1 border rounded-lg">
-              {allUsers.map((user) => {
+              {(Array.isArray(allUsers) ? allUsers : []).map((user) => {
                 const isAuth = authorizedUserIds.includes(user.id);
                 return (
                   <button

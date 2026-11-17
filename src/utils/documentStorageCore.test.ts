@@ -243,3 +243,110 @@ test('prepareStampMetadataPatch excludes heavy content/binary fields and dehydra
   assert.equal((patch.stamps as Array<{ imageUrl: string }>)[0].imageUrl, '');
 });
 
+test('reconcilePendingDocSyncWithCloud and mergeCloudAndLocalDocuments preserve pending uploads, dirty stamps, and pending deletes', async () => {
+  const {
+    reconcilePendingDocSyncWithCloud,
+    mergeCloudAndLocalDocuments,
+    getPendingDocSyncIds,
+    buildDocStampsSignature,
+  } = await import('./documentStorageCore');
+
+  const localStamp = {
+    id: 'stamp-new',
+    sealId: 'seal-1',
+    sealName: '企业公章',
+    sealType: 'company' as const,
+    imageUrl: 'data:image/png;base64,STAMPIMG',
+    x: 210,
+    y: 480,
+    width: 155,
+    height: 155,
+    rotation: 0,
+    opacity: 0.95,
+    pageNumber: 2,
+    placedByUserId: 'user-admin',
+    placedByUserName: '黄微',
+    placedAt: '2026-11-17',
+    verificationCode: 'V-999',
+  };
+
+  const pendingState = {
+    upsertIds: ['doc-local-new', 'doc-already-uploaded'],
+    dirtyStampsByDocId: {
+      'doc-cloud-dirty': {
+        stamps: [localStamp],
+        status: 'signed' as const,
+        auditHash: 'hash-local-signed',
+        updatedAt: '2026-11-17',
+      },
+      'doc-cloud-synced': {
+        stamps: [localStamp],
+        status: 'signed' as const,
+        auditHash: 'hash-synced',
+        updatedAt: '2026-11-17',
+      },
+    },
+    deletes: ['doc-still-cloud', 'doc-gone-from-cloud'],
+  };
+
+  const cloudDocs: DocumentItem[] = [
+    makeDoc({ id: 'doc-already-uploaded', title: '已落地云端.pdf' }),
+    makeDoc({ id: 'doc-cloud-dirty', status: 'pending', stamps: [], auditHash: '' }),
+    makeDoc({
+      id: 'doc-cloud-synced',
+      status: 'signed',
+      stamps: [{ ...localStamp, imageUrl: '' }],
+      auditHash: 'hash-synced',
+    }),
+    makeDoc({ id: 'doc-still-cloud', title: '等待删除.pdf' }),
+  ];
+
+  const reconciled = reconcilePendingDocSyncWithCloud(cloudDocs, pendingState);
+  assert.deepEqual(reconciled.upsertIds, ['doc-local-new']);
+  assert.equal('doc-cloud-dirty' in reconciled.dirtyStampsByDocId, true);
+  assert.equal('doc-cloud-synced' in reconciled.dirtyStampsByDocId, false);
+  assert.deepEqual(reconciled.deletes, ['doc-still-cloud']);
+  assert.deepEqual(getPendingDocSyncIds(reconciled).sort(), [
+    'doc-cloud-dirty',
+    'doc-local-new',
+    'doc-still-cloud',
+  ]);
+
+  const prevDocs: DocumentItem[] = [
+    makeDoc({ id: 'doc-local-new', title: '离线上传的合同.pdf' }),
+    makeDoc({ id: 'doc-cloud-dirty', status: 'signed', stamps: [localStamp], auditHash: 'hash-local-signed' }),
+    makeDoc({ id: 'doc-already-uploaded', title: '已落地云端.pdf' }),
+  ];
+
+  const merged = mergeCloudAndLocalDocuments(
+    cloudDocs,
+    prevDocs,
+    new Set(reconciled.upsertIds),
+    new Set(reconciled.deletes),
+    reconciled.dirtyStampsByDocId
+  );
+
+  assert.deepEqual(
+    merged.map((d) => d.id),
+    ['doc-local-new', 'doc-already-uploaded', 'doc-cloud-dirty', 'doc-cloud-synced']
+  );
+
+  const dirtyMerged = merged.find((d) => d.id === 'doc-cloud-dirty')!;
+  assert.equal(dirtyMerged.status, 'signed');
+  assert.equal(dirtyMerged.stamps.length, 1);
+  assert.equal(dirtyMerged.stamps[0].id, 'stamp-new');
+  assert.equal(
+    buildDocStampsSignature(dirtyMerged.stamps, dirtyMerged.status, dirtyMerged.auditHash),
+    buildDocStampsSignature([localStamp], 'signed', 'hash-local-signed')
+  );
+});
+
+test('prepareDocumentForPersistence compacts oversized non-binary HTML below Firestore 1MB safety threshold', () => {
+  const hugeHtml = '<p>正文</p><img src="data:image/png;base64,' + 'A'.repeat(400_000) + '"/>';
+  const doc = makeDoc({ id: 'doc-huge-html', content: hugeHtml, rawFileBase64: undefined });
+  const { firestoreDoc } = prepareDocumentForPersistence(doc);
+  assert.ok(String(firestoreDoc.content).length <= 250_000);
+  assert.equal(String(firestoreDoc.content).includes('data:image/png'), false);
+});
+
+

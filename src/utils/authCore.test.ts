@@ -7,7 +7,9 @@ import {
   ensureBootstrapUsers,
   hashPassword,
   mergeCloudAndLocalUsers,
+  reconcilePendingUserSyncWithCloud,
   resolveAuthenticatedUserFromSession,
+  sanitizeUserForFirestore,
   sha256Hex,
   validateNewUserCredentials,
   validatePasswordChange,
@@ -208,4 +210,49 @@ test('mergeCloudAndLocalUsers preserves locally created users and password chang
   assert.equal(merged.users.length, 2);
   assert.equal(authenticateUser(merged.users, 'zhoumin', 'pass1234').ok, true);
   assert.equal(authenticateUser(merged.users, '黄微', 'updatedPass').ok, true);
+});
+
+test('sanitizeUserForFirestore strips undefined keys to prevent Firestore write rejection', () => {
+  const userWithUndefined: User = {
+    ...buildDefaultAdminUser(),
+    lastLoginAt: undefined,
+  };
+  const sanitized = sanitizeUserForFirestore(userWithUndefined);
+  assert.equal('lastLoginAt' in sanitized, false);
+});
+
+test('reconcilePendingUserSyncWithCloud prunes synced users and keeps truly pending ones', () => {
+  const syncedUser: User = {
+    id: 'user-1',
+    username: 'u1',
+    passwordHash: hashPassword('pass1234', 's1'),
+    status: 'active',
+    name: '已同步用户',
+    role: 'signer',
+    title: '经办',
+    department: '法务',
+    email: 'u1@test.com',
+    phone: '13800000001',
+    avatar: '🧑‍💼',
+    authorizedSealIds: ['seal-1'],
+    createdAt: '2026-11-17',
+  };
+  const pendingOnlyUser: User = {
+    ...syncedUser,
+    id: 'user-2',
+    username: 'u2',
+    name: '待同步用户',
+  };
+
+  const next = reconcilePendingUserSyncWithCloud([syncedUser], {
+    upserts: {
+      [syncedUser.id]: syncedUser,
+      [pendingOnlyUser.id]: pendingOnlyUser,
+    },
+    deletes: ['user-deleted-already', 'user-1'],
+  });
+
+  assert.equal(Boolean(next.upserts[syncedUser.id]), false);
+  assert.equal(Boolean(next.upserts[pendingOnlyUser.id]), true);
+  assert.deepEqual(next.deletes, ['user-1']);
 });

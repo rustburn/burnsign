@@ -148,7 +148,9 @@ export function prepareDocumentForPersistence(
 
   const compactContent = hasBinary
     ? compactFallbackHtml(docItem.content)
-    : docItem.content;
+    : docItem.content && docItem.content.length > 250_000
+      ? compactFallbackHtml(docItem.content, 250_000)
+      : docItem.content;
 
   const compactStamps = dehydrateStampsForStorage(docItem.stamps || []);
 
@@ -190,17 +192,107 @@ export function prepareDocumentForPersistence(
   };
 }
 
+export const PENDING_DOC_SYNC_KEY = 'signcraft_pending_doc_sync_v1';
+
+export interface DirtyDocStampPatch {
+  stamps: PlacedStamp[];
+  status: DocumentItem['status'];
+  auditHash: string;
+  updatedAt: string;
+}
+
+export interface PendingDocSyncState {
+  upsertIds: string[];
+  dirtyStampsByDocId: Record<string, DirtyDocStampPatch>;
+  deletes: string[];
+}
+
+export function buildDocStampsSignature(
+  stamps: PlacedStamp[] = [],
+  status: DocumentItem['status'] = 'pending',
+  auditHash: string = ''
+): string {
+  const normalizedStamps = (stamps || []).map((s) =>
+    [
+      s.id,
+      s.sealId,
+      Math.round((s.x || 0) * 100) / 100,
+      Math.round((s.y || 0) * 100) / 100,
+      Math.round((s.width || 0) * 100) / 100,
+      Math.round((s.height || 0) * 100) / 100,
+      Math.round((s.rotation || 0) * 100) / 100,
+      Math.round((s.opacity ?? 1) * 1000) / 1000,
+      s.pageNumber || 1,
+      s.dateStampText || '',
+      s.pagingGroupId || '',
+    ].join(':')
+  );
+  return `${status}|${auditHash || ''}|${normalizedStamps.join(';')}`;
+}
+
+export function reconcilePendingDocSyncWithCloud(
+  cloudDocs: DocumentItem[],
+  pending: PendingDocSyncState,
+  activeInFlightIds?: ReadonlySet<string>
+): PendingDocSyncState {
+  const cloudById = new Map(cloudDocs.map((d) => [d.id, d]));
+
+  const nextUpsertIds = (pending.upsertIds || []).filter((id) => {
+    if (activeInFlightIds?.has(id)) return true;
+    return !cloudById.has(id);
+  });
+
+  const nextDirtyStamps: Record<string, DirtyDocStampPatch> = {};
+  for (const [docId, patch] of Object.entries(pending.dirtyStampsByDocId || {})) {
+    const cloudDoc = cloudById.get(docId);
+    if (!cloudDoc) {
+      // Document not in cloud yet (or being uploaded offline) — keep dirty patch
+      nextDirtyStamps[docId] = patch;
+      continue;
+    }
+    const cloudSig = buildDocStampsSignature(
+      cloudDoc.stamps || [],
+      cloudDoc.status,
+      cloudDoc.auditHash || ''
+    );
+    const patchSig = buildDocStampsSignature(patch.stamps, patch.status, patch.auditHash);
+    if (cloudSig !== patchSig) {
+      nextDirtyStamps[docId] = patch;
+    }
+  }
+
+  const nextDeletes = (pending.deletes || []).filter((id) => cloudById.has(id));
+
+  return {
+    upsertIds: Array.from(new Set(nextUpsertIds)),
+    dirtyStampsByDocId: nextDirtyStamps,
+    deletes: Array.from(new Set(nextDeletes)),
+  };
+}
+
+export function getPendingDocSyncIds(state: PendingDocSyncState): string[] {
+  return Array.from(
+    new Set([
+      ...(state.upsertIds || []),
+      ...Object.keys(state.dirtyStampsByDocId || {}),
+      ...(state.deletes || []),
+    ])
+  );
+}
+
 /**
  * Merges incoming Firestore snapshot documents with current client state.
- * - Preserves newly uploaded/in-flight documents in pendingDocIds until Firestore echoes them back.
- * - Filters out documents currently being deleted in deletingDocIds.
+ * - Preserves newly uploaded/in-flight/pending documents until Firestore echoes them back.
+ * - Preserves local unsynced/dirty stamp patches over stale cloud snapshots.
+ * - Filters out documents currently being deleted or pending deletion.
  * - Preserves already-hydrated rawFileBase64 in memory if the cloud metadata document offloaded binary chunks.
  */
 export function mergeCloudAndLocalDocuments(
   cloudDocs: DocumentItem[],
   prevDocs: DocumentItem[],
   pendingDocIds: ReadonlySet<string>,
-  deletingDocIds: ReadonlySet<string>
+  deletingDocIds: ReadonlySet<string>,
+  dirtyStampsByDocId?: Record<string, DirtyDocStampPatch>
 ): DocumentItem[] {
   const prevById = new Map<string, DocumentItem>();
   for (const d of prevDocs) {
@@ -214,6 +306,9 @@ export function mergeCloudAndLocalDocuments(
     if (deletingDocIds.has(cd.id)) continue;
     cloudIds.add(cd.id);
     const existing = prevById.get(cd.id);
+    const dirtyPatch = dirtyStampsByDocId?.[cd.id];
+    const sourceStamps = dirtyPatch ? dirtyPatch.stamps : (cd.stamps || []);
+
     const existingStampImgById = new Map<string, string>();
     if (existing?.stamps) {
       for (const es of existing.stamps) {
@@ -221,7 +316,7 @@ export function mergeCloudAndLocalDocuments(
         if (es.sealId && es.imageUrl) existingStampImgById.set(`seal:${es.sealId}`, es.imageUrl);
       }
     }
-    const hydratedStamps = (cd.stamps || []).map((cs) => {
+    const hydratedStamps = sourceStamps.map((cs) => {
       if (cs.imageUrl) return cs;
       const fallbackUrl =
         existingStampImgById.get(cs.id) || existingStampImgById.get(`seal:${cs.sealId}`);
@@ -230,6 +325,9 @@ export function mergeCloudAndLocalDocuments(
     mergedCloud.push({
       ...cd,
       stamps: hydratedStamps,
+      status: dirtyPatch ? dirtyPatch.status : cd.status,
+      auditHash: dirtyPatch ? dirtyPatch.auditHash : cd.auditHash,
+      updatedAt: dirtyPatch ? dirtyPatch.updatedAt : cd.updatedAt,
       rawFileBase64: cd.rawFileBase64 || existing?.rawFileBase64,
       hasExternalBinary: cd.hasExternalBinary ?? existing?.hasExternalBinary,
       binaryChunkCount: cd.binaryChunkCount ?? existing?.binaryChunkCount,
@@ -240,7 +338,18 @@ export function mergeCloudAndLocalDocuments(
   const pendingLocal: DocumentItem[] = [];
   for (const pd of prevDocs) {
     if (!cloudIds.has(pd.id) && !deletingDocIds.has(pd.id) && pendingDocIds.has(pd.id)) {
-      pendingLocal.push(pd);
+      const dirtyPatch = dirtyStampsByDocId?.[pd.id];
+      if (dirtyPatch) {
+        pendingLocal.push({
+          ...pd,
+          stamps: dirtyPatch.stamps,
+          status: dirtyPatch.status,
+          auditHash: dirtyPatch.auditHash,
+          updatedAt: dirtyPatch.updatedAt,
+        });
+      } else {
+        pendingLocal.push(pd);
+      }
     }
   }
 

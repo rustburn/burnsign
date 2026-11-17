@@ -154,11 +154,27 @@ export async function processSealImageDetailed(
         }
       }
 
+      let finalDataUrl = finalCanvas.toDataURL('image/png');
+      while (finalDataUrl.length > 700_000 && Math.max(finalW, finalH) > 200) {
+        finalW = Math.max(120, Math.round(finalW * 0.78));
+        finalH = Math.max(120, Math.round(finalH * 0.78));
+        const compactCanvas = document.createElement('canvas');
+        compactCanvas.width = finalW;
+        compactCanvas.height = finalH;
+        const compactCtx = compactCanvas.getContext('2d');
+        if (!compactCtx) break;
+        compactCtx.imageSmoothingEnabled = true;
+        compactCtx.imageSmoothingQuality = 'high';
+        compactCtx.drawImage(finalCanvas, 0, 0, finalW, finalH);
+        finalCanvas = compactCanvas;
+        finalDataUrl = finalCanvas.toDataURL('image/png');
+      }
+
       const wasCropped = extracted.width < srcW || extracted.height < srcH;
       const invScale = scale > 0 ? 1 / scale : 1;
 
       resolve({
-        dataUrl: finalCanvas.toDataURL('image/png'),
+        dataUrl: finalDataUrl,
         width: finalW,
         height: finalH,
         originalWidth,

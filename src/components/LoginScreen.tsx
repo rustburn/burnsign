@@ -2,15 +2,21 @@ import React, { useState, useEffect } from 'react';
 import { Stamp, Lock, Eye, EyeOff, AlertCircle, ShieldCheck } from './Icons.tsx';
 
 interface LoginScreenProps {
-  onLogin: (account: string, password: string) => { ok: true } | { ok: false; message: string };
+  onLogin: (account: string, password: string) => Promise<{ ok: true } | { ok: false; message: string }>;
   isCloudSynced: boolean;
+  cloudUsersLoaded?: boolean;
 }
 
-export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, isCloudSynced }) => {
+export const LoginScreen: React.FC<LoginScreenProps> = ({
+  onLogin,
+  isCloudSynced,
+  cloudUsersLoaded = false,
+}) => {
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [lockUntilMs, setLockUntilMs] = useState<number>(0);
   const [remainingSeconds, setRemainingSeconds] = useState(0);
@@ -35,29 +41,35 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, isCloudSynced
 
   const isTemporarilyLocked = remainingSeconds > 0;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (isTemporarilyLocked) {
       setErrorMessage(`连续输错密码次数过多，请等待 ${remainingSeconds} 秒后再试`);
       return;
     }
 
-    const result = onLogin(account, password);
-    if (!result.ok) {
-      const nextFailures = failedAttempts + 1;
-      setFailedAttempts(nextFailures);
-      if (nextFailures >= 5) {
-        setLockUntilMs(Date.now() + 15_000);
-        setErrorMessage('连续多次密码校验失败，请 15 秒后重试或联系管理员重置密码');
-      } else {
-        setErrorMessage(result.message);
+    setIsSubmitting(true);
+    try {
+      const result = await onLogin(account, password);
+      if (!result.ok) {
+        const nextFailures = failedAttempts + 1;
+        setFailedAttempts(nextFailures);
+        if (nextFailures >= 5) {
+          setLockUntilMs(Date.now() + 15_000);
+          setErrorMessage('连续多次密码校验失败，请 15 秒后重试或联系管理员重置密码');
+        } else {
+          setErrorMessage(result.message);
+        }
+        return;
       }
-      return;
-    }
 
-    setErrorMessage('');
-    setFailedAttempts(0);
-    setLockUntilMs(0);
+      setErrorMessage('');
+      setFailedAttempts(0);
+      setLockUntilMs(0);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -119,7 +131,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, isCloudSynced
         <div className="hidden lg:flex items-center justify-between text-xs text-slate-400 pt-8 border-t border-slate-800/80">
           <span>SignCraft 企业电子签章系统</span>
           <span className="tabular-nums">
-            {isCloudSynced ? '数据同步：云端 + 本地容灾' : '数据同步：本地安全缓存模式'}
+            {!cloudUsersLoaded
+              ? '正在连接 SQLite 服务端账号库...'
+              : isCloudSynced
+              ? '数据存储：SQLite 数据库 + 文件目录直存'
+              : '服务端暂未响应 · 本地缓存模式'}
           </span>
         </div>
       </aside>
@@ -207,11 +223,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, isCloudSynced
 
             <button
               type="submit"
-              disabled={isTemporarilyLocked}
+              disabled={isTemporarilyLocked || isSubmitting}
               className="w-full h-11 px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors focus:outline-none focus:ring-2 focus:ring-red-600 focus:ring-offset-2"
             >
               <Lock className="w-4 h-4" />
-              <span>{isTemporarilyLocked ? `请等待 ${remainingSeconds} 秒后重试` : '登录平台'}</span>
+              <span>
+                {isTemporarilyLocked
+                  ? `请等待 ${remainingSeconds} 秒后重试`
+                  : isSubmitting
+                  ? '正在校验账号与云端状态...'
+                  : '登录平台'}
+              </span>
             </button>
           </form>
 

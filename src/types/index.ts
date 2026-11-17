@@ -24,7 +24,8 @@ export interface Seal {
   id: string;
   name: string;
   type: SealType;
-  imageUrl: string; // Base64 Data URL or SVG string
+  imageUrl: string; // Serving URL (/api/files/seals/...) or Base64 Data URL while editing
+  imageFileName?: string; // Filename inside uploads/seals folder
   securityCode: string; // 13-16 digit official registration / anti-counterfeit code
   ownerOrg: string;
   isTransparent: boolean;
@@ -78,10 +79,13 @@ export interface DocumentItem {
   category: string;
   fileType?: DocumentFileType;
   fileName?: string;
+  storedFileName?: string; // Filename inside uploads/documents folder
+  fileUrl?: string; // Serving URL (/api/files/documents/...)
+  fileSize?: number; // Byte size of stored binary file
   content: string; // HTML formatted content
-  rawFileBase64?: string; // Stored Base64 for PDF or DOCX
-  binaryChunkCount?: number; // Number of Firestore chunks when binary exceeds single doc limit
-  hasExternalBinary?: boolean; // True when rawFileBase64 is stored in subcollection chunks / IndexedDB
+  rawFileBase64?: string; // In-memory Base64 for PDF, DOCX, or XLSX (never stored in SQLite)
+  binaryChunkCount?: number;
+  hasExternalBinary?: boolean; // True when binary is stored on disk in uploads/documents
   pageCount: number;
   status: DocumentStatus;
   createdAt: string;

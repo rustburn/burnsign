@@ -14,6 +14,7 @@ import {
   HelpCircle,
   ChevronDown,
   ChevronUp,
+  AlertCircle,
 } from './Icons.tsx';
 import { PDFDocument } from 'pdf-lib';
 import {
@@ -28,8 +29,8 @@ import {
   buildPdfPageBoxesFromBytes,
   exportStampedDocument,
 } from '../utils/documentExporter.ts';
-import { fetchAndHydrateDocumentBinary } from '../utils/documentStorage.ts';
-import { db } from '../firebase.ts';
+import { hydrateDocumentBinaryFromServer } from '../utils/sqliteApiClient.ts';
+import { CloudSyncBanner } from './CloudSyncBanner.tsx';
 import {
   getEngineDisplayMeta,
   inferDocumentFileType,
@@ -45,6 +46,10 @@ interface DocumentListViewProps {
   onSelectDocumentForStamping: (docId: string) => void;
   onCreateDocument: (doc: Omit<DocumentItem, 'id' | 'createdAt' | 'updatedAt' | 'stamps'>) => void;
   onDeleteDocument: (docId: string) => void;
+  isCloudSynced?: boolean;
+  pendingSyncDocIds?: string[];
+  onRetryCloudSync?: () => Promise<void>;
+  isSyncingCloud?: boolean;
 }
 
 export const DocumentListView: React.FC<DocumentListViewProps> = ({
@@ -53,6 +58,10 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
   onSelectDocumentForStamping,
   onCreateDocument,
   onDeleteDocument,
+  isCloudSynced = true,
+  pendingSyncDocIds = [],
+  onRetryCloudSync,
+  isSyncingCloud = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | DocumentItem['status']>('all');
@@ -98,7 +107,7 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
     try {
       let base64 = doc.rawFileBase64;
       if (!base64) {
-        base64 = (await fetchAndHydrateDocumentBinary(db, doc.id)) || undefined;
+        base64 = (await hydrateDocumentBinaryFromServer(doc)) || undefined;
       }
 
         if (base64) {
@@ -145,9 +154,10 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
             }
           }
 
+        const docStamps = Array.isArray(doc.stamps) ? doc.stamps : [];
         if (isValidPdfBuffer(pdfBytes)) {
           const pageBoxes = await buildPdfPageBoxesFromBytes(pdfBytes);
-          await exportStampedDocument(doc, doc.stamps, null, 'pdf', {
+          await exportStampedDocument(doc, docStamps, null, 'pdf', {
             pdfBytes,
             pageBoxes,
           });
@@ -162,11 +172,11 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
       tempDiv.style.width = '794px';
       tempDiv.style.minHeight = '1123px';
       tempDiv.style.background = '#ffffff';
-      tempDiv.innerHTML = formatWordDocumentHtml(doc.content);
+      tempDiv.innerHTML = formatWordDocumentHtml(doc.content || '');
       document.body.appendChild(tempDiv);
 
       try {
-        await exportStampedDocument(doc, doc.stamps, tempDiv, 'pdf');
+        await exportStampedDocument(doc, Array.isArray(doc.stamps) ? doc.stamps : [], tempDiv, 'pdf');
       } finally {
         document.body.removeChild(tempDiv);
       }
@@ -178,13 +188,15 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
     }
   };
 
-  const filteredDocs = documents.filter((doc) => {
+  const safeDocs = Array.isArray(documents) ? documents : [];
+  const q = searchQuery.toLowerCase();
+  const filteredDocs = safeDocs.filter((doc) => {
     const matchesSearch =
-      doc.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      doc.docNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      doc.category.toLowerCase().includes(searchQuery.toLowerCase());
+      (doc.title || '').toLowerCase().includes(q) ||
+      (doc.docNumber || '').toLowerCase().includes(q) ||
+      (doc.category || '').toLowerCase().includes(q);
     const matchesStatus = statusFilter === 'all' || doc.status === statusFilter;
-    const docType = inferDocumentFileType(doc.fileType, doc.title);
+    const docType = inferDocumentFileType(doc.fileType, doc.title || doc.fileName || '');
     const matchesFileType = fileTypeFilter === 'all' || docType === fileTypeFilter;
     return matchesSearch && matchesStatus && matchesFileType;
   });
@@ -457,10 +469,25 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
         </div>
       </div>
 
+      {/* Sync Pending / Server Reconnect Banner */}
+      <CloudSyncBanner
+        entityLabel="合同"
+        pendingCount={pendingSyncDocIds.length}
+        isCloudSynced={isCloudSynced}
+        isSyncingCloud={isSyncingCloud}
+        onRetryCloudSync={onRetryCloudSync}
+        pendingTitle={`当前有 ${pendingSyncDocIds.length} 份合同文档变更尚未写入 SQLite 服务端`}
+        pendingDescription="未同步的合同原件与印章位置已暂存在本地缓存与 IndexedDB 中；连接恢复后可点击右侧按钮立即写入服务端文件夹。"
+        retryButtonLabel="立即写入服务端"
+        syncingButtonLabel="正在写入合同..."
+      />
+
       {/* Documents Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {filteredDocs.map((doc) => {
           const isSigned = doc.status === 'signed';
+          const isPendingCloudSync = pendingSyncDocIds.includes(doc.id);
+          const docStamps = Array.isArray(doc.stamps) ? doc.stamps : [];
 
           return (
             <div
@@ -469,45 +496,52 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
             >
               <div>
                 <div className="flex items-start justify-between gap-2 mb-2">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     {getFileTypeBadge(doc.fileType)}
                     <span className="text-[10px] font-mono text-gray-500">
                       {doc.docNumber}
                     </span>
                   </div>
-                  <span
-                    className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                      isSigned
-                        ? 'bg-green-100 text-green-700'
-                        : 'bg-amber-100 text-amber-700'
-                    }`}
-                  >
-                    {isSigned ? '已完成盖章存证' : '待加盖印章'}
-                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isPendingCloudSync && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                        待写入服务端
+                      </span>
+                    )}
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                        isSigned
+                          ? 'bg-green-100 text-green-700'
+                          : 'bg-amber-100 text-amber-700'
+                      }`}
+                    >
+                      {isSigned ? '已完成盖章存证' : '待加盖印章'}
+                    </span>
+                  </div>
                 </div>
 
                 <h3 className="font-bold text-sm text-gray-900 line-clamp-2 mt-1">
-                  {doc.title}
+                  {doc.title || '未命名合同文档'}
                 </h3>
-                <p className="text-xs text-gray-500 mt-1">{doc.category}</p>
+                <p className="text-xs text-gray-500 mt-1">{doc.category || '业务合同'}</p>
 
                 <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between text-xs text-gray-500">
                   <span>已加盖印章：</span>
                   <span className="font-bold text-red-600">
-                    {doc.stamps.length > 0 ? `${doc.stamps.length} 枚印章/签名` : '尚未盖章'}
+                    {docStamps.length > 0 ? `${docStamps.length} 枚印章/签名` : '尚未盖章'}
                   </span>
                 </div>
 
                 {/* Stamped Seals preview tags */}
-                {doc.stamps.length > 0 && (
+                {docStamps.length > 0 && (
                   <div className="mt-2 flex flex-wrap gap-1">
-                    {doc.stamps.map((st) => (
+                    {docStamps.map((st, stIdx) => (
                       <span
-                        key={st.id}
+                        key={st.id || `st-${stIdx}`}
                         className="text-[10px] bg-red-50 text-red-700 px-2 py-0.5 rounded-full border border-red-100 flex items-center gap-1 font-medium"
                       >
                         <Stamp className="w-2.5 h-2.5" />
-                        <span className="truncate max-w-[120px]">{st.sealName}</span>
+                        <span className="truncate max-w-[120px]">{st.sealName || '电子印章'}</span>
                       </span>
                     ))}
                   </div>
@@ -524,7 +558,7 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
                   <span>{isSigned ? '查看/移动印章' : '进入盖章并移动位置'}</span>
                 </button>
 
-                {(isSigned || doc.stamps.length > 0) && (
+                {(isSigned || docStamps.length > 0) && (
                   <button
                     onClick={() => handleQuickDownload(doc)}
                     disabled={downloadingDocId === doc.id}

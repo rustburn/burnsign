@@ -16,6 +16,7 @@ import {
   MIN_PASSWORD_LENGTH,
   validateNewUserCredentials,
 } from '../utils/authCore.ts';
+import { CloudSyncBanner } from './CloudSyncBanner.tsx';
 
 interface UserManagementModalProps {
   isOpen: boolean;
@@ -28,6 +29,10 @@ interface UserManagementModalProps {
   onDeleteUser: (userId: string) => void;
   onResetUserPassword: (userId: string, newPassword: string) => void;
   onToggleUserStatus: (userId: string) => void;
+  isCloudSynced?: boolean;
+  pendingSyncUserIds?: string[];
+  onRetryCloudSync?: () => Promise<void>;
+  isSyncingCloud?: boolean;
 }
 
 const AVATAR_OPTIONS = ['👨‍💼', '👩‍💼', '👨‍⚖️', '👩‍⚖️', '🧑‍💻', '👩‍💻', '🧐', '🧑‍💼', '👷‍♂️'];
@@ -41,6 +46,10 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   onDeleteUser,
   onResetUserPassword,
   onToggleUserStatus,
+  isCloudSynced = true,
+  pendingSyncUserIds = [],
+  onRetryCloudSync,
+  isSyncingCloud = false,
 }) => {
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
@@ -386,18 +395,39 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         </form>
       )}
 
+      {/* Sync Pending / Server Reconnect Banner */}
+      <CloudSyncBanner
+        entityLabel="账号"
+        pendingCount={pendingSyncUserIds.length}
+        isCloudSynced={isCloudSynced}
+        isSyncingCloud={isSyncingCloud}
+        onRetryCloudSync={onRetryCloudSync}
+        canSync={isAdmin}
+        pendingTitle={`当前有 ${pendingSyncUserIds.length} 个账号的变更尚未写入 SQLite 服务端`}
+        pendingDescription="未同步写入服务端的账号/密码修改仅暂存在当前浏览器本地，其他电脑暂无法使用。连接恢复后可点击右侧按钮立即写入。"
+        retryButtonLabel="立即写入服务端"
+        syncingButtonLabel="正在写入账号..."
+      />
+
       {/* Users Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {users.map((u) => {
+        {(Array.isArray(users) ? users : []).map((u) => {
           const isCurrent = u.id === currentUser.id;
           const isUserEditing = editingUserId === u.id;
           const isResettingPwd = resetPwdUserId === u.id;
           const isDisabled = u.status === 'disabled';
+          const isPendingCloudSync = pendingSyncUserIds.includes(u.id);
+          const safeUserSealIds = Array.isArray(u.authorizedSealIds) ? u.authorizedSealIds : [];
+          const safeSeals = Array.isArray(seals) ? seals : [];
 
           const userSeals =
             u.role === 'admin'
-              ? seals
-              : seals.filter((s) => u.authorizedSealIds.includes(s.id) || s.authorizedUserIds.includes(u.id));
+              ? safeSeals
+              : safeSeals.filter(
+                  (s) =>
+                    safeUserSealIds.includes(s.id) ||
+                    (Array.isArray(s.authorizedUserIds) && s.authorizedUserIds.includes(u.id))
+                );
 
           return (
             <div
@@ -427,6 +457,11 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                         {isDisabled && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-200 text-gray-700">
                             已停用
+                          </span>
+                        )}
+                        {isPendingCloudSync && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                            待写入服务端
                           </span>
                         )}
                       </div>
@@ -538,8 +573,8 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   <div className="mt-3 p-3 bg-gray-50 rounded-xl border border-gray-200 space-y-2">
                     <p className="text-[11px] font-bold text-gray-700">勾选授权印章：</p>
                     <div className="max-h-32 overflow-y-auto space-y-1">
-                      {seals.map((s) => {
-                        const hasSeal = u.authorizedSealIds.includes(s.id);
+                      {safeSeals.map((s) => {
+                        const hasSeal = safeUserSealIds.includes(s.id);
                         return (
                           <label key={s.id} className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
                             <input
@@ -547,8 +582,8 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                               checked={hasSeal}
                               onChange={(e) => {
                                 const nextSeals = e.target.checked
-                                  ? [...u.authorizedSealIds, s.id]
-                                  : u.authorizedSealIds.filter((id) => id !== s.id);
+                                  ? [...safeUserSealIds, s.id]
+                                  : safeUserSealIds.filter((id) => id !== s.id);
                                 onUpdateUserPermissions(u.id, nextSeals);
                               }}
                               className="rounded text-red-600"
