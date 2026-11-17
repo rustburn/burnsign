@@ -206,3 +206,40 @@ test('prepareDocumentForPersistence dehydrates >24KB seal-backed stamp images an
   assert.equal(restored[2].imageUrl, heavySealPng);
 });
 
+test('prepareStampMetadataPatch excludes heavy content/binary fields and dehydrates seal images', async () => {
+  const { prepareStampMetadataPatch } = await import('./documentStorageCore');
+  const heavySealPng = 'data:image/png;base64,' + 'B'.repeat(50_000);
+  const patch = prepareStampMetadataPatch(
+    [
+      {
+        id: 'stamp-1',
+        sealId: 'seal-1',
+        sealName: '公章',
+        sealType: 'company',
+        imageUrl: heavySealPng,
+        x: 120,
+        y: 340,
+        width: 150,
+        height: 150,
+        rotation: 0,
+        opacity: 0.95,
+        pageNumber: 2,
+        placedByUserId: 'u1',
+        placedByUserName: '张建国',
+        placedAt: '2026-11-17',
+        verificationCode: 'V-1',
+      },
+    ],
+    'pending',
+    'hash-abc',
+    '2026-11-17'
+  );
+
+  assert.equal('content' in patch, false);
+  assert.equal('rawFileBase64' in patch, false);
+  assert.equal(patch.status, 'pending');
+  assert.equal(patch.auditHash, 'hash-abc');
+  assert.equal(patch.updatedAt, '2026-11-17');
+  assert.equal((patch.stamps as Array<{ imageUrl: string }>)[0].imageUrl, '');
+});
+

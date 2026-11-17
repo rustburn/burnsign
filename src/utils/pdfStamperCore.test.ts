@@ -76,4 +76,8 @@ test('findBestPdfAnchor locates Party B official seal and Party A signature anch
   const aAnchor = findBestPdfAnchor(anchors, 'partyA');
   assert.ok(aAnchor);
   assert.equal(aAnchor?.text, '甲方（盖章）：世纪互联');
+
+  // When scoped to pageIndex 0, page 1's anchors should not match
+  assert.equal(findBestPdfAnchor(anchors, 'partyB', 0), null);
+  assert.equal(findBestPdfAnchor(anchors, 'partyB', 1)?.text, '公章：');
 });

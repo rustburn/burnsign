@@ -108,13 +108,20 @@ export interface PdfTextAnchor {
  */
 export function findBestPdfAnchor(
   anchors: PdfTextAnchor[],
-  role: 'partyB' | 'partyA'
+  role: 'partyB' | 'partyA',
+  preferredPageIndex?: number
 ): PdfTextAnchor | null {
   if (!anchors || anchors.length === 0) return null;
 
+  const scopedAnchors =
+    typeof preferredPageIndex === 'number'
+      ? anchors.filter((a) => a.pageIndex === preferredPageIndex)
+      : anchors;
+  if (scopedAnchors.length === 0) return null;
+
   if (role === 'partyB') {
     return (
-      anchors.find(
+      scopedAnchors.find(
         (a) =>
           (a.text.includes('乙方（盖章') ||
             a.text.includes('乙方(盖章') ||
@@ -124,14 +131,14 @@ export function findBestPdfAnchor(
             a.text.includes('公章:')) &&
           !a.text.includes('甲方')
       ) ||
-      anchors.find((a) => a.text.includes('盖章处') && !a.text.includes('甲方')) ||
-      anchors.find((a) => a.text.includes('乙方') && (a.text.includes('章') || a.text.includes('签'))) ||
+      scopedAnchors.find((a) => a.text.includes('盖章处') && !a.text.includes('甲方')) ||
+      scopedAnchors.find((a) => a.text.includes('乙方') && (a.text.includes('章') || a.text.includes('签'))) ||
       null
     );
   }
 
   return (
-    anchors.find(
+    scopedAnchors.find(
       (a) =>
         (a.text.includes('甲方（盖章') ||
           a.text.includes('甲方(盖章') ||
@@ -139,7 +146,7 @@ export function findBestPdfAnchor(
           a.text.includes('甲方（签章')) &&
         !a.text.includes('乙方')
     ) ||
-    anchors.find((a) => a.text.includes('甲方') && (a.text.includes('章') || a.text.includes('签'))) ||
+    scopedAnchors.find((a) => a.text.includes('甲方') && (a.text.includes('章') || a.text.includes('签'))) ||
     null
   );
 }

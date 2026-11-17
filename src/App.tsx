@@ -15,7 +15,20 @@ import {
 import { Header } from './components/Header.tsx';
 import { MobileBottomNav } from './components/MobileBottomNav.tsx';
 import { StampingWorkspace } from './components/StampingWorkspace.tsx';
+import { LoginScreen } from './components/LoginScreen.tsx';
+import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { cleanDocumentContent } from './utils/binaryUtils.ts';
+import {
+  AUTH_SESSION_STORAGE_KEY,
+  PendingUserSyncState,
+  authenticateUser,
+  createAuthSessionRecord,
+  ensureBootstrapUsers,
+  hashPassword,
+  mergeCloudAndLocalUsers,
+  resolveAuthenticatedUserFromSession,
+  validatePasswordChange,
+} from './utils/authCore.ts';
 
 const DocumentListView = lazy(() =>
   import('./components/DocumentListView.tsx').then((m) => ({ default: m.DocumentListView }))
@@ -60,20 +73,100 @@ function loadFirebaseBundle(): Promise<FirebaseBundle> {
   return firebaseBundlePromise;
 }
 
+const PENDING_USER_SYNC_KEY = 'signcraft_pending_user_sync_v1';
+
+function loadPendingUserSync(): PendingUserSyncState {
+  try {
+    const raw = localStorage.getItem(PENDING_USER_SYNC_KEY);
+    if (!raw) return { upserts: {}, deletes: [] };
+    const parsed = JSON.parse(raw) as Partial<PendingUserSyncState>;
+    return {
+      upserts: parsed.upserts && typeof parsed.upserts === 'object' ? parsed.upserts : {},
+      deletes: Array.isArray(parsed.deletes) ? parsed.deletes : [],
+    };
+  } catch {
+    return { upserts: {}, deletes: [] };
+  }
+}
+
+function savePendingUserSync(state: PendingUserSyncState): void {
+  try {
+    localStorage.setItem(PENDING_USER_SYNC_KEY, JSON.stringify(state));
+  } catch {}
+}
+
+function markPendingUserUpsert(user: User): void {
+  const current = loadPendingUserSync();
+  current.upserts[user.id] = user;
+  current.deletes = current.deletes.filter((id) => id !== user.id);
+  savePendingUserSync(current);
+}
+
+function markPendingUserDelete(userId: string): void {
+  const current = loadPendingUserSync();
+  delete current.upserts[userId];
+  if (!current.deletes.includes(userId)) {
+    current.deletes.push(userId);
+  }
+  savePendingUserSync(current);
+}
+
+function clearPendingUserUpsertIfUnchanged(snapshot: User): void {
+  const current = loadPendingUserSync();
+  const pending = current.upserts[snapshot.id];
+  if (!pending) return;
+  if (
+    pending.passwordHash === snapshot.passwordHash &&
+    pending.status === snapshot.status &&
+    pending.username === snapshot.username &&
+    pending.lastLoginAt === snapshot.lastLoginAt &&
+    (pending.authorizedSealIds || []).join(',') === (snapshot.authorizedSealIds || []).join(',')
+  ) {
+    delete current.upserts[snapshot.id];
+    savePendingUserSync(current);
+  }
+}
+
+function clearPendingUserDelete(userId: string): void {
+  const current = loadPendingUserSync();
+  if (current.deletes.includes(userId)) {
+    current.deletes = current.deletes.filter((id) => id !== userId);
+    savePendingUserSync(current);
+  }
+}
+
 export default function App() {
   const [isCloudSynced, setIsCloudSynced] = useState<boolean>(true);
 
-  // Users state
+  // Users state (always bootstrap/migrate initial admin 黄微 with password abc123)
   const [users, setUsers] = useState<User[]>(() => {
-    const saved = localStorage.getItem('signcraft_users');
-    return saved ? JSON.parse(saved) : INITIAL_USERS;
+    try {
+      const saved = localStorage.getItem('signcraft_users');
+      const parsed: User[] = saved ? JSON.parse(saved) : INITIAL_USERS;
+      return ensureBootstrapUsers(parsed).users;
+    } catch {
+      return ensureBootstrapUsers(INITIAL_USERS).users;
+    }
   });
 
-  const [currentUser, setCurrentUser] = useState<User>(() => {
-    const savedId = localStorage.getItem('signcraft_current_user_id');
-    const found = users.find((u) => u.id === savedId);
-    return found || users[0] || INITIAL_USERS[0];
+  // Strictly require an authenticated session (never auto-login without credentials)
+  const [authenticatedUserId, setAuthenticatedUserId] = useState<string | null>(() => {
+    try {
+      const rawSession = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+      const savedUsersRaw = localStorage.getItem('signcraft_users');
+      const parsedUsers: User[] = savedUsersRaw ? JSON.parse(savedUsersRaw) : INITIAL_USERS;
+      const bootstrapped = ensureBootstrapUsers(parsedUsers).users;
+      const resolved = resolveAuthenticatedUserFromSession(rawSession, bootstrapped);
+      return resolved ? resolved.id : null;
+    } catch {
+      return null;
+    }
   });
+  const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
+
+  const currentUser: User | null = authenticatedUserId
+    ? users.find((u) => u.id === authenticatedUserId && u.status !== 'disabled') || null
+    : null;
 
   // Seals state
   const [seals, setSeals] = useState<Seal[]>(() => {
@@ -128,6 +221,20 @@ export default function App() {
 
   const pendingUploadIdsRef = useRef<Set<string>>(new Set());
   const deletingDocIdsRef = useRef<Set<string>>(new Set());
+  const stampSyncTimersRef = useRef<Map<string, number>>(new Map());
+  const usersRef = useRef<User[]>(users);
+  usersRef.current = users;
+  const commitUsersUpdate = (updater: (prev: User[]) => User[]): User[] => {
+    const nextUsers = updater(usersRef.current);
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
+    try {
+      localStorage.setItem('signcraft_users', JSON.stringify(nextUsers));
+    } catch {}
+    return nextUsers;
+  };
+  const documentsRef = useRef<DocumentItem[]>(documents);
+  documentsRef.current = documents;
   const sealsRef = useRef<Seal[]>(seals);
   useEffect(() => {
     sealsRef.current = seals;
@@ -141,6 +248,13 @@ export default function App() {
       }
     } catch {}
   }, [currentDocId]);
+
+  useEffect(() => {
+    return () => {
+      stampSyncTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      stampSyncTimersRef.current.clear();
+    };
+  }, []);
 
   // 1 & 2. Deferred Connection Validation & Firestore Real-time Sync (runs right after Page 1 renders, or 1500ms fallback)
   useEffect(() => {
@@ -156,12 +270,27 @@ export default function App() {
       loadFirebaseBundle()
         .then(({ firebase, firestore, storage }) => {
           if (cancelled) return;
-          const { db, handleFirestoreError, OperationType, testConnection } = firebase;
+          const {
+            db,
+            handleFirestoreError,
+            isFirestoreWritePaused,
+            onFirestoreQuotaPaused,
+            OperationType,
+            testConnection,
+          } = firebase;
           const { collection, onSnapshot, doc, setDoc } = firestore;
           const { persistDocumentToCloudAndCache } = storage;
 
+          unsubs.push(
+            onFirestoreQuotaPaused((paused) => {
+              if (!cancelled && paused) {
+                setIsCloudSynced(false);
+              }
+            })
+          );
+
           testConnection().then((connected) => {
-            if (!cancelled) setIsCloudSynced(connected);
+            if (!cancelled) setIsCloudSynced(connected && !isFirestoreWritePaused());
           });
 
           // A. Users collection listener
@@ -169,15 +298,29 @@ export default function App() {
             onSnapshot(
               collection(db, 'users'),
               (snapshot) => {
+                const pendingSync = loadPendingUserSync();
                 if (snapshot.empty) {
-                  INITIAL_USERS.forEach((u) => {
-                    setDoc(doc(db, 'users', u.id), u).catch((err) =>
-                      handleFirestoreError(err, OperationType.WRITE, `users/${u.id}`)
-                    );
-                  });
+                  const merged = mergeCloudAndLocalUsers(INITIAL_USERS, usersRef.current, pendingSync);
+                  usersRef.current = merged.users;
+                  setUsers(merged.users);
+                  if (!isFirestoreWritePaused()) {
+                    merged.users.forEach((u) => {
+                      if (isFirestoreWritePaused()) return;
+                      setDoc(doc(db, 'users', u.id), u).catch((err) =>
+                        handleFirestoreError(err, OperationType.WRITE, `users/${u.id}`)
+                      );
+                    });
+                  }
                 } else {
                   const cloudUsers = snapshot.docs.map((d) => d.data() as User);
-                  setUsers(cloudUsers);
+                  const merged = mergeCloudAndLocalUsers(cloudUsers, usersRef.current, pendingSync);
+                  usersRef.current = merged.users;
+                  setUsers(merged.users);
+                  if (merged.changed && !isFirestoreWritePaused()) {
+                    setDoc(doc(db, 'users', merged.adminUser.id), merged.adminUser).catch((err) =>
+                      handleFirestoreError(err, OperationType.WRITE, `users/${merged.adminUser.id}`)
+                    );
+                  }
                 }
               },
               (error) => {
@@ -192,11 +335,14 @@ export default function App() {
               collection(db, 'seals'),
               (snapshot) => {
                 if (snapshot.empty) {
-                  INITIAL_SEALS.forEach((s) => {
-                    setDoc(doc(db, 'seals', s.id), s).catch((err) =>
-                      handleFirestoreError(err, OperationType.WRITE, `seals/${s.id}`)
-                    );
-                  });
+                  if (!isFirestoreWritePaused()) {
+                    INITIAL_SEALS.forEach((s) => {
+                      if (isFirestoreWritePaused()) return;
+                      setDoc(doc(db, 'seals', s.id), s).catch((err) =>
+                        handleFirestoreError(err, OperationType.WRITE, `seals/${s.id}`)
+                      );
+                    });
+                  }
                 } else {
                   const cloudSeals = snapshot.docs.map((d) => d.data() as Seal);
                   sealsRef.current = cloudSeals;
@@ -221,11 +367,14 @@ export default function App() {
               collection(db, 'documents'),
               (snapshot) => {
                 if (snapshot.empty) {
-                  INITIAL_DOCUMENTS.forEach((docItem) => {
-                    persistDocumentToCloudAndCache(db, docItem).catch((err) =>
-                      console.error('Failed seeding initial document:', err)
-                    );
-                  });
+                  if (!isFirestoreWritePaused()) {
+                    INITIAL_DOCUMENTS.forEach((docItem) => {
+                      if (isFirestoreWritePaused()) return;
+                      persistDocumentToCloudAndCache(db, docItem).catch((err) =>
+                        console.error('Failed seeding initial document:', err)
+                      );
+                    });
+                  }
                   return;
                 }
 
@@ -257,9 +406,11 @@ export default function App() {
                 const hasBenyun = cloudDocs.some((d) => d.id === 'doc-benyun');
                 if (!hasBenyun && !deletingDocIdsRef.current.has('doc-benyun')) {
                   cloudDocs.unshift(INITIAL_DOCUMENTS[0]);
-                  persistDocumentToCloudAndCache(db, INITIAL_DOCUMENTS[0]).catch((err) =>
-                    console.error('Failed ensuring doc-benyun:', err)
-                  );
+                  if (!isFirestoreWritePaused()) {
+                    persistDocumentToCloudAndCache(db, INITIAL_DOCUMENTS[0]).catch((err) =>
+                      console.error('Failed ensuring doc-benyun:', err)
+                    );
+                  }
                 }
 
                 setDocuments((prev) => {
@@ -295,11 +446,14 @@ export default function App() {
               collection(db, 'auditRecords'),
               (snapshot) => {
                 if (snapshot.empty) {
-                  INITIAL_AUDIT_LOGS.forEach((rec) => {
-                    setDoc(doc(db, 'auditRecords', rec.id), rec).catch((err) =>
-                      handleFirestoreError(err, OperationType.WRITE, `auditRecords/${rec.id}`)
-                    );
-                  });
+                  if (!isFirestoreWritePaused()) {
+                    INITIAL_AUDIT_LOGS.forEach((rec) => {
+                      if (isFirestoreWritePaused()) return;
+                      setDoc(doc(db, 'auditRecords', rec.id), rec).catch((err) =>
+                        handleFirestoreError(err, OperationType.WRITE, `auditRecords/${rec.id}`)
+                      );
+                    });
+                  }
                 } else {
                   const cloudRecords = snapshot.docs.map((d) => d.data() as AuditRecord);
                   cloudRecords.sort((a, b) => (b.timestamp > a.timestamp ? 1 : -1));
@@ -318,7 +472,7 @@ export default function App() {
         });
     };
 
-    const fallbackTimer = window.setTimeout(startSync, 1500);
+    const fallbackTimer = window.setTimeout(startSync, authenticatedUserId ? 1500 : 250);
     window.addEventListener('signcraft:first-page-rendered', startSync, { once: true });
 
     return () => {
@@ -341,10 +495,17 @@ export default function App() {
   }, [users]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem('signcraft_current_user_id', currentUser.id);
-    } catch {}
-  }, [currentUser]);
+    // Keep session valid only if user still exists and is active
+    if (authenticatedUserId) {
+      const activeUser = users.find((u) => u.id === authenticatedUserId && u.status !== 'disabled');
+      if (!activeUser) {
+        setAuthenticatedUserId(null);
+        try {
+          localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+        } catch {}
+      }
+    }
+  }, [users, authenticatedUserId]);
 
   useEffect(() => {
     try {
@@ -400,13 +561,14 @@ export default function App() {
     } catch {}
   }, [auditLogs]);
 
-  // Keep currentUser synced if user state changes
+  // Legacy cleanup: clear old password-free current user pointer when unauthenticated
   useEffect(() => {
-    const refreshed = users.find((u) => u.id === currentUser.id);
-    if (refreshed) {
-      setCurrentUser(refreshed);
+    if (!authenticatedUserId) {
+      try {
+        localStorage.removeItem('signcraft_current_user_id');
+      } catch {}
     }
-  }, [users, currentUser.id]);
+  }, [authenticatedUserId]);
 
   // Audit Log helper
   const addAuditRecord = (record: Omit<AuditRecord, 'id' | 'timestamp'>) => {
@@ -418,6 +580,7 @@ export default function App() {
     setAuditLogs((prev) => [newRecord, ...prev]);
 
     void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
       firestore
         .setDoc(firestore.doc(firebase.db, 'auditRecords', newRecord.id), newRecord)
         .catch((err) =>
@@ -426,18 +589,146 @@ export default function App() {
     });
   };
 
+  // Authentication Handlers
+  const handleLogin = (
+    account: string,
+    password: string
+  ): { ok: true } | { ok: false; message: string } => {
+    const res = authenticateUser(users, account, password);
+    if (!res.ok) {
+      return { ok: false, message: res.message };
+    }
+
+    const nowIso = new Date().toISOString();
+    const session = createAuthSessionRecord(res.user, nowIso);
+    try {
+      localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(session));
+    } catch {}
+
+    const updatedUser: User = { ...res.user, lastLoginAt: nowIso };
+    commitUsersUpdate((prev) =>
+      prev.map((u) => (u.id === res.user.id ? updatedUser : u))
+    );
+    markPendingUserUpsert(updatedUser);
+    setAuthenticatedUserId(res.user.id);
+    setActiveTab('workspace');
+
+    void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
+      firestore
+        .updateDoc(firestore.doc(firebase.db, 'users', res.user.id), { lastLoginAt: nowIso })
+        .then(() => clearPendingUserUpsertIfUnchanged(updatedUser))
+        .catch((err) =>
+          firebase.handleFirestoreError(err, firebase.OperationType.UPDATE, `users/${res.user.id}`)
+        );
+    });
+
+    addAuditRecord({
+      docId: '',
+      docTitle: '平台身份认证',
+      action: 'user_login',
+      operatorId: res.user.id,
+      operatorName: res.user.name,
+      details: `账号【${res.user.username || res.user.name}】通过密码校验登录平台`,
+      ipAddress: '124.64.18.23',
+      deviceInfo: 'Web Console',
+      hash: Math.random().toString(36).substr(2, 12),
+    });
+
+    return { ok: true };
+  };
+
+  const handleLogout = () => {
+    if (currentUser) {
+      addAuditRecord({
+        docId: '',
+        docTitle: '平台身份认证',
+        action: 'user_logout',
+        operatorId: currentUser.id,
+        operatorName: currentUser.name,
+        details: `账号【${currentUser.username || currentUser.name}】安全退出登录会话`,
+        ipAddress: '124.64.18.23',
+        deviceInfo: 'Web Console',
+        hash: Math.random().toString(36).substr(2, 12),
+      });
+    }
+    try {
+      localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+      localStorage.removeItem('signcraft_current_user_id');
+    } catch {}
+    setShowChangePasswordModal(false);
+    setAuthenticatedUserId(null);
+    setActiveTab('workspace');
+  };
+
+  const handleChangeOwnPassword = (
+    currentPassword: string,
+    newPassword: string,
+    confirmPassword: string
+  ): { valid: true } | { valid: false; error: string } => {
+    if (!currentUser) {
+      return { valid: false, error: '当前未登录' };
+    }
+    const validation = validatePasswordChange({
+      user: currentUser,
+      currentPassword,
+      newPassword,
+      confirmPassword,
+    });
+    if (!validation.valid) {
+      return { valid: false, error: validation.error };
+    }
+
+    const updatedUser: User = { ...currentUser, passwordHash: validation.newHash };
+    commitUsersUpdate((prev) =>
+      prev.map((u) => (u.id === currentUser.id ? updatedUser : u))
+    );
+    markPendingUserUpsert(updatedUser);
+
+    void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
+      firestore
+        .updateDoc(firestore.doc(firebase.db, 'users', currentUser.id), {
+          passwordHash: validation.newHash,
+        })
+        .then(() => clearPendingUserUpsertIfUnchanged(updatedUser))
+        .catch((err) =>
+          firebase.handleFirestoreError(err, firebase.OperationType.UPDATE, `users/${currentUser.id}`)
+        );
+    });
+
+    addAuditRecord({
+      docId: '',
+      docTitle: '账号密码安全',
+      action: 'change_password',
+      operatorId: currentUser.id,
+      operatorName: currentUser.name,
+      details: `用户【${currentUser.name}】修改了本人登录密码`,
+      ipAddress: '124.64.18.23',
+      deviceInfo: 'Web Console',
+      hash: Math.random().toString(36).substr(2, 12),
+    });
+
+    return { valid: true };
+  };
+
   // User Actions
   const handleAddUser = (newUserData: Omit<User, 'id' | 'createdAt'>) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
     const newUser: User = {
       ...newUserData,
+      status: newUserData.status || 'active',
       id: `user-${Date.now()}`,
       createdAt: new Date().toISOString().slice(0, 10),
     };
-    setUsers((prev) => [...prev, newUser]);
+    commitUsersUpdate((prev) => [...prev, newUser]);
+    markPendingUserUpsert(newUser);
 
     void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
       firestore
         .setDoc(firestore.doc(firebase.db, 'users', newUser.id), newUser)
+        .then(() => clearPendingUserUpsertIfUnchanged(newUser))
         .catch((err) =>
           firebase.handleFirestoreError(err, firebase.OperationType.WRITE, `users/${newUser.id}`)
         );
@@ -449,25 +740,99 @@ export default function App() {
       action: 'authorize_user',
       operatorId: currentUser.id,
       operatorName: currentUser.name,
-      details: `创建了新用户【${newUser.name}】(${newUser.department} · ${newUser.title}) 并配置印章权限`,
+      details: `创建了新用户【${newUser.name}】(账号: ${newUser.username || newUser.name} · ${newUser.department}) 并配置印章权限`,
       ipAddress: '124.64.18.23',
       deviceInfo: 'Web Console',
       hash: Math.random().toString(36).substr(2, 12),
     });
   };
 
+  const handleResetUserPassword = (userId: string, newPassword: string) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const targetUser = usersRef.current.find((u) => u.id === userId);
+    if (!targetUser) return;
+    const nextHash = hashPassword(newPassword);
+    const updatedUser: User = { ...targetUser, passwordHash: nextHash };
+
+    commitUsersUpdate((prev) =>
+      prev.map((u) => (u.id === userId ? updatedUser : u))
+    );
+    markPendingUserUpsert(updatedUser);
+
+    void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
+      firestore
+        .updateDoc(firestore.doc(firebase.db, 'users', userId), { passwordHash: nextHash })
+        .then(() => clearPendingUserUpsertIfUnchanged(updatedUser))
+        .catch((err) =>
+          firebase.handleFirestoreError(err, firebase.OperationType.UPDATE, `users/${userId}`)
+        );
+    });
+
+    addAuditRecord({
+      docId: '',
+      docTitle: '账号密码安全',
+      action: 'change_password',
+      operatorId: currentUser.id,
+      operatorName: currentUser.name,
+      details: `管理员【${currentUser.name}】重置了账号【${targetUser.username || targetUser.name}】的登录密码`,
+      ipAddress: '124.64.18.23',
+      deviceInfo: 'Web Admin',
+      hash: Math.random().toString(36).substr(2, 12),
+    });
+  };
+
+  const handleToggleUserStatus = (userId: string) => {
+    if (!currentUser || currentUser.role !== 'admin' || userId === currentUser.id) return;
+    const targetUser = usersRef.current.find((u) => u.id === userId);
+    if (!targetUser || targetUser.role === 'admin') return;
+    const nextStatus = targetUser.status === 'disabled' ? 'active' : 'disabled';
+    const updatedUser: User = { ...targetUser, status: nextStatus };
+
+    commitUsersUpdate((prev) =>
+      prev.map((u) => (u.id === userId ? updatedUser : u))
+    );
+    markPendingUserUpsert(updatedUser);
+
+    void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
+      firestore
+        .updateDoc(firestore.doc(firebase.db, 'users', userId), { status: nextStatus })
+        .then(() => clearPendingUserUpsertIfUnchanged(updatedUser))
+        .catch((err) =>
+          firebase.handleFirestoreError(err, firebase.OperationType.UPDATE, `users/${userId}`)
+        );
+    });
+
+    addAuditRecord({
+      docId: '',
+      docTitle: '系统用户管理',
+      action: 'authorize_user',
+      operatorId: currentUser.id,
+      operatorName: currentUser.name,
+      details: `${nextStatus === 'disabled' ? '停用' : '启用'}了用户【${targetUser.name}】的平台登录权限`,
+      ipAddress: '124.64.18.23',
+      deviceInfo: 'Web Admin',
+      hash: Math.random().toString(36).substr(2, 12),
+    });
+  };
+
   const handleUpdateUserPermissions = (userId: string, sealIds: string[]) => {
-    setUsers((prev) =>
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const targetUser = usersRef.current.find((u) => u.id === userId);
+    const updatedUser = targetUser ? { ...targetUser, authorizedSealIds: sealIds } : null;
+    commitUsersUpdate((prev) =>
       prev.map((u) => (u.id === userId ? { ...u, authorizedSealIds: sealIds } : u))
     );
-    const targetUser = users.find((u) => u.id === userId);
-    if (targetUser) {
-      const updatedUser = { ...targetUser, authorizedSealIds: sealIds };
+    if (updatedUser) {
+      markPendingUserUpsert(updatedUser);
       void loadFirebaseBundle().then(({ firebase, firestore }) => {
+        if (firebase.isFirestoreWritePaused()) return;
         firestore
-          .setDoc(firestore.doc(firebase.db, 'users', userId), updatedUser)
+          .updateDoc(firestore.doc(firebase.db, 'users', userId), { authorizedSealIds: sealIds })
+          .then(() => clearPendingUserUpsertIfUnchanged(updatedUser))
           .catch((err) =>
-            firebase.handleFirestoreError(err, firebase.OperationType.WRITE, `users/${userId}`)
+            firebase.handleFirestoreError(err, firebase.OperationType.UPDATE, `users/${userId}`)
           );
       });
     }
@@ -486,10 +851,14 @@ export default function App() {
   };
 
   const handleDeleteUser = (userId: string) => {
-    setUsers((prev) => prev.filter((u) => u.id !== userId));
+    if (!currentUser || currentUser.role !== 'admin' || userId === currentUser.id) return;
+    commitUsersUpdate((prev) => prev.filter((u) => u.id !== userId));
+    markPendingUserDelete(userId);
     void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
       firestore
         .deleteDoc(firestore.doc(firebase.db, 'users', userId))
+        .then(() => clearPendingUserDelete(userId))
         .catch((err) =>
           firebase.handleFirestoreError(err, firebase.OperationType.DELETE, `users/${userId}`)
         );
@@ -507,6 +876,7 @@ export default function App() {
     setSeals((prev) => [newSeal, ...prev]);
 
     void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
       firestore
         .setDoc(firestore.doc(firebase.db, 'seals', newSeal.id), newSeal)
         .catch((err) =>
@@ -515,30 +885,42 @@ export default function App() {
     });
 
     if (newSeal.authorizedUserIds && newSeal.authorizedUserIds.length > 0) {
-      setUsers((prev) =>
-        prev.map((u) => {
-          if (newSeal.authorizedUserIds.includes(u.id) && !u.authorizedSealIds.includes(newSeal.id)) {
-            const updated = { ...u, authorizedSealIds: [...u.authorizedSealIds, newSeal.id] };
-            void loadFirebaseBundle().then(({ firebase, firestore }) => {
-              firestore
-                .setDoc(firestore.doc(firebase.db, 'users', u.id), updated)
-                .catch((err) =>
-                  firebase.handleFirestoreError(err, firebase.OperationType.WRITE, `users/${u.id}`)
-                );
-            });
-            return updated;
-          }
-          return u;
-        })
-      );
+      const usersToPatch = usersRef.current
+        .filter((u) => newSeal.authorizedUserIds.includes(u.id) && !u.authorizedSealIds.includes(newSeal.id))
+        .map((u) => ({ ...u, authorizedSealIds: [...u.authorizedSealIds, newSeal.id] }));
+
+      if (usersToPatch.length > 0) {
+        const patchMap = new Map(usersToPatch.map((u) => [u.id, u.authorizedSealIds]));
+        commitUsersUpdate((prev) =>
+          prev.map((u) => {
+            const nextIds = patchMap.get(u.id);
+            return nextIds ? { ...u, authorizedSealIds: nextIds } : u;
+          })
+        );
+        usersToPatch.forEach((u) => markPendingUserUpsert(u));
+        void loadFirebaseBundle().then(({ firebase, firestore }) => {
+          if (firebase.isFirestoreWritePaused()) return;
+          usersToPatch.forEach((u) => {
+            if (firebase.isFirestoreWritePaused()) return;
+            firestore
+              .updateDoc(firestore.doc(firebase.db, 'users', u.id), {
+                authorizedSealIds: u.authorizedSealIds,
+              })
+              .then(() => clearPendingUserUpsertIfUnchanged(u))
+              .catch((err) =>
+                firebase.handleFirestoreError(err, firebase.OperationType.UPDATE, `users/${u.id}`)
+              );
+          });
+        });
+      }
     }
 
     addAuditRecord({
       docId: '',
       docTitle: '电子印章库',
       action: 'upload_seal',
-      operatorId: currentUser.id,
-      operatorName: currentUser.name,
+      operatorId: currentUser?.id || '',
+      operatorName: currentUser?.name || '',
       sealName: newSeal.name,
       details: `由管理员添加了新电子印章【${newSeal.name}】(备案号: ${newSeal.securityCode}) 并授权了 ${newSeal.authorizedUserIds.length} 位用户`,
       ipAddress: '124.64.18.23',
@@ -550,6 +932,7 @@ export default function App() {
   const handleUpdateSeal = (updatedSeal: Seal) => {
     setSeals((prev) => prev.map((s) => (s.id === updatedSeal.id ? updatedSeal : s)));
     void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
       firestore
         .setDoc(firestore.doc(firebase.db, 'seals', updatedSeal.id), updatedSeal)
         .catch((err) =>
@@ -561,6 +944,7 @@ export default function App() {
   const handleDeleteSeal = (sealId: string) => {
     setSeals((prev) => prev.filter((s) => s.id !== sealId));
     void loadFirebaseBundle().then(({ firebase, firestore }) => {
+      if (firebase.isFirestoreWritePaused()) return;
       firestore
         .deleteDoc(firestore.doc(firebase.db, 'seals', sealId))
         .catch((err) =>
@@ -576,9 +960,10 @@ export default function App() {
     status: DocumentItem['status'],
     auditHash: string
   ) => {
-    const targetDoc = documents.find((d) => d.id === docId);
+    const targetDoc = documentsRef.current.find((d) => d.id === docId);
     if (!targetDoc) return;
 
+    const wasSigned = targetDoc.status === 'signed';
     const updatedDoc: DocumentItem = {
       ...targetDoc,
       stamps,
@@ -587,33 +972,73 @@ export default function App() {
       updatedAt: new Date().toISOString().slice(0, 10),
     };
 
-    setDocuments((prev) =>
-      prev.map((d) => (d.id === docId ? updatedDoc : d))
-    );
+    const nextDocs = documentsRef.current.map((d) => (d.id === docId ? updatedDoc : d));
+    documentsRef.current = nextDocs;
+    setDocuments(nextDocs);
 
-    void loadFirebaseBundle().then(({ firebase, storage }) => {
-      storage
-        .persistDocumentToCloudAndCache(firebase.db, updatedDoc)
-        .catch((err) => console.error('Failed persisting updated document stamps:', err));
-    });
-
-    const usedSealIds = stamps.map((s) => s.sealId);
-    setSeals((prev) =>
-      prev.map((seal) => {
-        if (usedSealIds.includes(seal.id)) {
-          const updated = { ...seal, usageCount: seal.usageCount + 1 };
-          void loadFirebaseBundle().then(({ firebase, firestore }) => {
-            firestore
-              .setDoc(firestore.doc(firebase.db, 'seals', seal.id), updated)
-              .catch((err) =>
-                firebase.handleFirestoreError(err, firebase.OperationType.WRITE, `seals/${seal.id}`)
-              );
+    const flushCloudStampSync = () => {
+      stampSyncTimersRef.current.delete(docId);
+      const latest = documentsRef.current.find((d) => d.id === docId);
+      if (!latest) return;
+      void loadFirebaseBundle().then(({ firebase, storage }) => {
+        if (firebase.isFirestoreWritePaused()) return;
+        storage
+          .persistDocumentStampsPatchToCloud(
+            firebase.db,
+            docId,
+            latest.stamps || [],
+            latest.status,
+            latest.auditHash || ''
+          )
+          .catch((err) => {
+            if (!firebase.isFirestoreQuotaError(err)) {
+              console.error('Failed persisting updated document stamps:', err);
+            }
           });
-          return updated;
+      });
+    };
+
+    const existingTimer = stampSyncTimersRef.current.get(docId);
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+    }
+
+    // Flush immediately on contract finalization, otherwise debounce 1200ms so drags/sliders batch into 1 tiny write
+    if (status === 'signed' && !wasSigned) {
+      flushCloudStampSync();
+    } else {
+      const timerId = window.setTimeout(flushCloudStampSync, 1200);
+      stampSyncTimersRef.current.set(docId, timerId);
+    }
+
+    // Increment seal usageCount via lightweight partial field update ONLY once when finalizing signature
+    if (status === 'signed' && !wasSigned && stamps.length > 0) {
+      const uniqueUsedSealIds = Array.from(new Set(stamps.map((s) => s.sealId)));
+      const updatedSealCounts: Array<{ id: string; usageCount: number }> = [];
+      const nextSeals = sealsRef.current.map((seal) => {
+        if (uniqueUsedSealIds.includes(seal.id)) {
+          const nextCount = (seal.usageCount || 0) + 1;
+          updatedSealCounts.push({ id: seal.id, usageCount: nextCount });
+          return { ...seal, usageCount: nextCount };
         }
         return seal;
-      })
-    );
+      });
+      if (updatedSealCounts.length > 0) {
+        sealsRef.current = nextSeals;
+        setSeals(nextSeals);
+        void loadFirebaseBundle().then(({ firebase, firestore }) => {
+          if (firebase.isFirestoreWritePaused()) return;
+          updatedSealCounts.forEach(({ id, usageCount }) => {
+            if (firebase.isFirestoreWritePaused()) return;
+            firestore
+              .updateDoc(firestore.doc(firebase.db, 'seals', id), { usageCount })
+              .catch((err) =>
+                firebase.handleFirestoreError(err, firebase.OperationType.UPDATE, `seals/${id}`)
+              );
+          });
+        });
+      }
+    }
   };
 
   const handleCreateDocument = (
@@ -636,15 +1061,19 @@ export default function App() {
     void loadFirebaseBundle().then(({ firebase, storage }) => {
       storage
         .persistDocumentToCloudAndCache(firebase.db, newDoc)
-        .catch((err) => console.error('Failed persisting created document:', err));
+        .catch((err) => {
+          if (!firebase.isFirestoreQuotaError(err)) {
+            console.error('Failed persisting created document:', err);
+          }
+        });
     });
 
     addAuditRecord({
       docId: newDoc.id,
       docTitle: newDoc.title,
       action: 'create',
-      operatorId: currentUser.id,
-      operatorName: currentUser.name,
+      operatorId: currentUser?.id || '',
+      operatorName: currentUser?.name || '',
       details: `创建了待签约文件【${newDoc.title}】`,
       ipAddress: '124.64.18.23',
       deviceInfo: 'Web Console',
@@ -661,7 +1090,11 @@ export default function App() {
     void loadFirebaseBundle().then(({ firebase, storage }) => {
       storage
         .deleteDocumentFromCloudAndCache(firebase.db, docId, targetDoc?.binaryChunkCount || 0)
-        .catch((err) => console.error('Failed deleting document:', err));
+        .catch((err) => {
+          if (!firebase.isFirestoreQuotaError(err)) {
+            console.error('Failed deleting document:', err);
+          }
+        });
     });
 
     if (currentDocId === docId && documents.length > 1) {
@@ -678,18 +1111,23 @@ export default function App() {
 
   const pendingDocsCount = documents.filter((d) => d.status === 'pending').length;
 
+  // Enforce mandatory password login before rendering platform workspace
+  if (!currentUser) {
+    return <LoginScreen onLogin={handleLogin} isCloudSynced={isCloudSynced} />;
+  }
+
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col font-sans text-gray-900 pb-16 md:pb-0">
       {/* Top Header */}
       <Header
         currentUser={currentUser}
-        allUsers={users}
-        onSelectUser={setCurrentUser}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         isMobilePreview={isMobilePreview}
         onToggleMobilePreview={() => setIsMobilePreview(!isMobilePreview)}
         isCloudSynced={isCloudSynced}
+        onLogout={handleLogout}
+        onOpenChangePassword={() => setShowChangePasswordModal(true)}
       />
 
       {/* Main Content Area */}
@@ -756,7 +1194,8 @@ export default function App() {
                   onAddUser={handleAddUser}
                   onUpdateUserPermissions={handleUpdateUserPermissions}
                   onDeleteUser={handleDeleteUser}
-                  onSwitchUser={setCurrentUser}
+                  onResetUserPassword={handleResetUserPassword}
+                  onToggleUserStatus={handleToggleUserStatus}
                 />
               )}
 
@@ -772,6 +1211,14 @@ export default function App() {
         onSelectTab={setActiveTab}
         pendingCount={pendingDocsCount}
         forceVisible={isMobilePreview}
+      />
+
+      {/* Change Password Modal */}
+      <ChangePasswordModal
+        isOpen={showChangePasswordModal}
+        username={currentUser.username || currentUser.name}
+        onClose={() => setShowChangePasswordModal(false)}
+        onSubmitChangePassword={handleChangeOwnPassword}
       />
     </div>
   );

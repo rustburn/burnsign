@@ -1,7 +1,12 @@
 export type UserRole = 'admin' | 'signer' | 'auditor';
+export type UserAccountStatus = 'active' | 'disabled';
 
 export interface User {
   id: string;
+  username?: string; // Unique login account identifier
+  passwordHash?: string; // Salted SHA-256 digest: sha256$<salt>$<hex>
+  status?: UserAccountStatus;
+  lastLoginAt?: string;
   name: string;
   role: UserRole;
   title: string;
@@ -90,7 +95,16 @@ export interface AuditRecord {
   id: string;
   docId: string;
   docTitle: string;
-  action: 'create' | 'upload_seal' | 'authorize_user' | 'stamp_document' | 'verify_stamp' | 'export_document';
+  action:
+    | 'create'
+    | 'upload_seal'
+    | 'authorize_user'
+    | 'stamp_document'
+    | 'verify_stamp'
+    | 'export_document'
+    | 'user_login'
+    | 'user_logout'
+    | 'change_password';
   operatorId: string;
   operatorName: string;
   sealName?: string;

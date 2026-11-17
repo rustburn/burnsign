@@ -110,6 +110,24 @@ export function rehydrateStampsWithSeals(
 }
 
 /**
+ * Builds a minimal Firestore merge patch for stamp/status updates so moving or placing stamps
+ * never re-writes document HTML content or binary file chunks.
+ */
+export function prepareStampMetadataPatch(
+  stamps: PlacedStamp[],
+  status: DocumentItem['status'],
+  auditHash: string,
+  updatedAt: string = new Date().toISOString().slice(0, 10)
+): Record<string, unknown> {
+  return stripUndefinedFields({
+    stamps: dehydrateStampsForStorage(stamps || []),
+    status,
+    auditHash: auditHash || '',
+    updatedAt,
+  });
+}
+
+/**
  * Prepares a DocumentItem for persistence across Firestore, Subcollection Chunks, and localStorage.
  * - localStorageDoc omits rawFileBase64 completely so localStorage never hits 5MB QuotaExceededError.
  * - firestoreDoc offloads rawFileBase64 > 350KB into chunks so setDoc never hits Firestore's 1 MiB limit.

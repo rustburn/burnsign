@@ -6,10 +6,17 @@ import {
   setDoc,
   deleteDoc,
 } from 'firebase/firestore';
-import type { DocumentItem } from '../types/index.ts';
-import { handleFirestoreError, OperationType } from '../firebase.ts';
+import type { DocumentItem, PlacedStamp } from '../types/index.ts';
+import {
+  handleFirestoreError,
+  isFirestoreQuotaError,
+  isFirestoreWritePaused,
+  markFirestoreQuotaPaused,
+  OperationType,
+} from '../firebase.ts';
 import {
   prepareDocumentForPersistence,
+  prepareStampMetadataPatch,
   reassembleBase64Chunks,
 } from './documentStorageCore.ts';
 
@@ -39,21 +46,48 @@ export async function persistDocumentToCloudAndCache(
     await saveBinaryToIndexedDB(docItem.id, docItem.rawFileBase64);
   }
 
+  if (isFirestoreWritePaused()) return;
+
   const { firestoreDoc, chunks } = prepareDocumentForPersistence(docItem);
 
-  // Write chunks first so any listener sees metadata only after chunks are available (or concurrently)
+  // Write chunks first so any listener sees metadata only after chunks are available
   if (chunks.length > 0) {
-    await Promise.all(
-      chunks.map((chunk) =>
-        setDoc(doc(firestoreDb, 'documents', docItem.id, 'chunks', `chunk_${chunk.index}`), chunk).catch((err) =>
-          handleFirestoreError(err, OperationType.WRITE, `documents/${docItem.id}/chunks/chunk_${chunk.index}`)
-        )
-      )
-    );
+    for (const chunk of chunks) {
+      if (isFirestoreWritePaused()) return;
+      try {
+        await setDoc(doc(firestoreDb, 'documents', docItem.id, 'chunks', `chunk_${chunk.index}`), chunk);
+      } catch (err) {
+        if (isFirestoreQuotaError(err)) {
+          markFirestoreQuotaPaused();
+          return;
+        }
+        handleFirestoreError(err, OperationType.WRITE, `documents/${docItem.id}/chunks/chunk_${chunk.index}`);
+      }
+    }
   }
+
+  if (isFirestoreWritePaused()) return;
 
   await setDoc(doc(firestoreDb, 'documents', docItem.id), firestoreDoc).catch((err) =>
     handleFirestoreError(err, OperationType.WRITE, `documents/${docItem.id}`)
+  );
+}
+
+/**
+ * Persists ONLY lightweight stamp/status metadata to /documents/{docId} via merge write,
+ * avoiding costly re-writes of binary chunks or full document HTML on stamp drags/edits.
+ */
+export async function persistDocumentStampsPatchToCloud(
+  firestoreDb: Firestore,
+  docId: string,
+  stamps: PlacedStamp[],
+  status: DocumentItem['status'],
+  auditHash: string
+): Promise<void> {
+  if (isFirestoreWritePaused()) return;
+  const patch = prepareStampMetadataPatch(stamps, status, auditHash);
+  await setDoc(doc(firestoreDb, 'documents', docId), patch, { merge: true }).catch((err) =>
+    handleFirestoreError(err, OperationType.UPDATE, `documents/${docId}`)
   );
 }
 
@@ -95,6 +129,8 @@ export async function deleteDocumentFromCloudAndCache(
 ): Promise<void> {
   await deleteBinaryFromIndexedDB(docId);
 
+  if (isFirestoreWritePaused()) return;
+
   if (chunkCount > 0) {
     const deletePromises: Promise<void>[] = [];
     for (let i = 0; i < chunkCount; i++) {
@@ -104,6 +140,8 @@ export async function deleteDocumentFromCloudAndCache(
     }
     await Promise.all(deletePromises);
   }
+
+  if (isFirestoreWritePaused()) return;
 
   await deleteDoc(doc(firestoreDb, 'documents', docId)).catch((err) =>
     handleFirestoreError(err, OperationType.DELETE, `documents/${docId}`)

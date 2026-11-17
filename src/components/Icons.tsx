@@ -114,6 +114,10 @@ export const ChevronLeft = createIcon('ChevronLeft', [
   ['path', { d: 'm15 18-6-6 6-6', key: '1wnfg3' }],
 ]);
 
+export const ChevronRight = createIcon('ChevronRight', [
+  ['path', { d: 'm9 18 6-6-6-6', key: 'mthhwq' }],
+]);
+
 export const ChevronUp = createIcon('ChevronUp', [
   ['path', { d: 'm18 15-6-6-6 6', key: '153udz' }],
 ]);
@@ -144,6 +148,13 @@ export const Edit2 = createIcon('Edit2', [
 export const Eye = createIcon('Eye', [
   ['path', { d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0', key: '1nclc0' }],
   ['circle', { cx: '12', cy: '12', r: '3', key: '1v7zrd' }],
+]);
+
+export const EyeOff = createIcon('EyeOff', [
+  ['path', { d: 'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49', key: 'ct8e1f' }],
+  ['path', { d: 'M14.084 14.158a3 3 0 0 1-4.242-4.242', key: '151rxh' }],
+  ['path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143', key: '13bj9a' }],
+  ['path', { d: 'm2 2 20 20', key: '1oh16' }],
 ]);
 
 export const FileCheck = createIcon('FileCheck', [
@@ -201,6 +212,11 @@ export const History = createIcon('History', [
   ['path', { d: 'M12 7v5l4 2', key: '1fdv2h' }],
 ]);
 
+export const KeyRound = createIcon('KeyRound', [
+  ['path', { d: 'M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z', key: '1s6t7t' }],
+  ['circle', { cx: '16.5', cy: '7.5', r: '.5', fill: 'currentColor', key: 'w0ekpg' }],
+]);
+
 export const Laptop = createIcon('Laptop', [
   ['path', { d: 'M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z', key: '1pdavp' }],
   ['path', { d: 'M20.054 15.987H3.946', key: '14rxg9' }],
@@ -209,6 +225,12 @@ export const Laptop = createIcon('Laptop', [
 export const Lock = createIcon('Lock', [
   ['rect', { width: '18', height: '11', x: '3', y: '11', rx: '2', ry: '2', key: '1w4ew1' }],
   ['path', { d: 'M7 11V7a5 5 0 0 1 10 0v4', key: 'fwvmzm' }],
+]);
+
+export const LogOut = createIcon('LogOut', [
+  ['path', { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4', key: '1uo3iy' }],
+  ['polyline', { points: '16 17 21 12 16 7', key: '1gabdz' }],
+  ['line', { x1: '21', x2: '9', y1: '12', y2: '12', key: '1p0k51' }],
 ]);
 
 export const Move = createIcon('Move', [

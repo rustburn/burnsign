@@ -4,12 +4,6 @@ import {
   getFirestore,
   doc,
   getDocFromServer,
-  collection,
-  onSnapshot,
-  setDoc,
-  getDocs,
-  deleteDoc,
-  updateDoc,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -46,7 +40,57 @@ export interface FirestoreErrorInfo {
   };
 }
 
+let firestoreQuotaPaused = false;
+const quotaListeners = new Set<(paused: boolean) => void>();
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code = (error as { code?: string })?.code;
+  if (code === 'resource-exhausted') return true;
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    msg.includes('resource-exhausted') ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded')
+  );
+}
+
+export function isFirestoreWritePaused(): boolean {
+  return firestoreQuotaPaused;
+}
+
+export function markFirestoreQuotaPaused(): void {
+  if (firestoreQuotaPaused) return;
+  firestoreQuotaPaused = true;
+  quotaListeners.forEach((cb) => {
+    try {
+      cb(true);
+    } catch {}
+  });
+}
+
+export function onFirestoreQuotaPaused(cb: (paused: boolean) => void): () => void {
+  quotaListeners.add(cb);
+  if (firestoreQuotaPaused) {
+    cb(true);
+  }
+  return () => {
+    quotaListeners.delete(cb);
+  };
+}
+
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  if (isFirestoreQuotaError(error)) {
+    const alreadyPaused = firestoreQuotaPaused;
+    markFirestoreQuotaPaused();
+    if (!alreadyPaused) {
+      console.warn(
+        `Firestore quota limit reached during ${operationType} (${path || 'unknown'}); switching writes to local persistence until quota resets.`
+      );
+    }
+    return;
+  }
+
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -74,6 +118,10 @@ export async function testConnection(): Promise<boolean> {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaPaused();
+      return false;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('Firebase client appears offline.');
     }

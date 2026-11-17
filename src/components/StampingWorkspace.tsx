@@ -30,6 +30,7 @@ import {
   ChevronDown,
   ChevronUp,
   ChevronLeft,
+  ChevronRight,
   PanelRightClose,
   PanelRightOpen,
   PanelLeftOpen,
@@ -52,6 +53,11 @@ import {
   removePagingSealGroup,
   type PageFrame,
 } from '../utils/pagingSealCore.ts';
+import {
+  computeStampPlacementOnPage,
+  detectActivePageFrame,
+  resolvePageNumberForStamp,
+} from '../utils/stampPlacementCore.ts';
 import {
   loadConvertedPdfFromIndexedDB,
   saveConvertedPdfToIndexedDB,
@@ -169,6 +175,8 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
 
   const currentDoc = documents.find((d) => d.id === currentDocId) || documents[0];
   const [stamps, setStamps] = useState<PlacedStamp[]>(currentDoc ? currentDoc.stamps : []);
+  const stampsRef = useRef<PlacedStamp[]>(stamps);
+  stampsRef.current = stamps;
   const [selectedStampId, setSelectedStampId] = useState<string | null>(null);
   const [zoomLevel, setZoomLevel] = useState<number>(100);
   const [isSignatureModalOpen, setIsSignatureModalOpen] = useState(false);
@@ -213,6 +221,10 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
   const [detectedPageCount, setDetectedPageCount] = useState<number>(() =>
     Math.max(1, currentDoc?.pageCount || 1)
   );
+  const [currentPageNumber, setCurrentPageNumber] = useState<number>(1);
+  const [paperUnscaledHeight, setPaperUnscaledHeight] = useState<number>(0);
+  const prevZoomRef = useRef<number>(100);
+  const lastUnscaledScrollTopRef = useRef<number>(0);
 
   // Native PDF / LibreOffice Option B state + docx-preview fallback ref
   const docxContainerRef = useRef<HTMLDivElement | null>(null);
@@ -274,6 +286,13 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
       renderedDocKeyRef.current = '';
       autoFitDocIdRef.current = '';
       setZoomLevel(100);
+      prevZoomRef.current = 100;
+      lastUnscaledScrollTopRef.current = 0;
+      setCurrentPageNumber(1);
+      if (paperContainerRef.current) {
+        paperContainerRef.current.scrollTop = 0;
+        paperContainerRef.current.scrollLeft = 0;
+      }
       setActivePdfBytes(null);
       setPdfPageBoxes([]);
       setPdfTextAnchors([]);
@@ -872,6 +891,104 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
     return () => window.clearTimeout(timer);
   }, [currentDoc?.id, isPdfViewerActive, pdfPageBoxes.length, isNativeDocxRendered, currentDoc?.content?.length]);
 
+  // Compute current visible viewport bounds [visTop, visBottom] in unscaled docPaperRef CSS coordinates
+  const getViewportBoundsInPaper = (): { visTop: number; visBottom: number } => {
+    const container = paperContainerRef.current;
+    const paper = docPaperRef.current;
+    const scale = zoomLevel / 100 || 1;
+    if (!container || !paper) {
+      return { visTop: 0, visBottom: 900 };
+    }
+    const cRect = container.getBoundingClientRect();
+    const pRect = paper.getBoundingClientRect();
+    const visTop = (cRect.top - pRect.top) / scale;
+    const visBottom = (cRect.bottom - pRect.top) / scale;
+    return {
+      visTop,
+      visBottom: visBottom > visTop ? visBottom : visTop + container.clientHeight / scale,
+    };
+  };
+
+  // Resolve the page frame currently occupying the majority of the user's scroll viewport
+  const getActiveVisiblePageFrame = (): {
+    pages: PageFrame[];
+    targetPage: PageFrame;
+    visTop: number;
+    visBottom: number;
+  } => {
+    const pages = getDocumentPageFrames();
+    const { visTop, visBottom } = getViewportBoundsInPaper();
+    const targetPage = detectActivePageFrame(pages, visTop, visBottom);
+    return { pages, targetPage, visTop, visBottom };
+  };
+
+  const syncCurrentPageFromViewport = () => {
+    const container = paperContainerRef.current;
+    if (container && zoomLevel === prevZoomRef.current) {
+      lastUnscaledScrollTopRef.current = container.scrollTop / (zoomLevel / 100 || 1);
+    }
+    const { targetPage } = getActiveVisiblePageFrame();
+    const nextNum = targetPage.pageIndex + 1;
+    setCurrentPageNumber((prev) => (prev === nextNum ? prev : nextNum));
+  };
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      syncCurrentPageFromViewport();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [currentDoc?.id, detectedPageCount, zoomLevel, isPdfViewerActive, isNativeDocxRendered]);
+
+  const scrollToPage = (targetPageNum: number) => {
+    const pages = getDocumentPageFrames();
+    const maxPage = Math.max(1, pages.length);
+    const clampedPage = Math.max(1, Math.min(maxPage, targetPageNum));
+    const frame = pages[clampedPage - 1];
+    const container = paperContainerRef.current;
+    const paper = docPaperRef.current;
+    if (frame && container && paper) {
+      const scale = zoomLevel / 100 || 1;
+      const cRect = container.getBoundingClientRect();
+      const pRect = paper.getBoundingClientRect();
+      const paperScrollOffsetTop = pRect.top - cRect.top + container.scrollTop;
+      const targetScrollTop = Math.max(0, Math.round(paperScrollOffsetTop + frame.top * scale - 16));
+      lastUnscaledScrollTopRef.current = targetScrollTop / scale;
+      container.scrollTo({ top: targetScrollTop, behavior: 'smooth' });
+    }
+    setCurrentPageNumber(clampedPage);
+  };
+
+  // Track unscaled paper height so CSS transform scaling collapses layout height cleanly without empty ghost void
+  useEffect(() => {
+    const paper = docPaperRef.current;
+    if (!paper) return;
+    const updateH = () => {
+      const h = paper.offsetHeight;
+      if (h > 0) setPaperUnscaledHeight(h);
+    };
+    updateH();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateH);
+    ro.observe(paper);
+    return () => ro.disconnect();
+  }, [currentDoc?.id, isPdfViewerActive, pdfPageBoxes.length, isNativeDocxRendered]);
+
+  // Preserve viewport scroll anchor when zoom level changes (e.g. auto-fit when right inspector opens)
+  useEffect(() => {
+    const prevZoom = prevZoomRef.current;
+    if (prevZoom === zoomLevel) return;
+    prevZoomRef.current = zoomLevel;
+    const container = paperContainerRef.current;
+    if (!container || prevZoom <= 0) return;
+    const targetScrollTop = Math.max(0, Math.round(lastUnscaledScrollTopRef.current * (zoomLevel / 100)));
+    requestAnimationFrame(() => {
+      if (paperContainerRef.current && targetScrollTop > 0) {
+        paperContainerRef.current.scrollTop = targetScrollTop;
+      }
+      syncCurrentPageFromViewport();
+    });
+  }, [zoomLevel]);
+
   // 1-Click Automatic Cross-Page Paging Seal (全自动骑缝章)
   const handleAutoPagingSeal = (
     sealOverride?: Seal,
@@ -934,7 +1051,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
     );
   };
 
-  // Place a seal onto the document
+  // Place a seal onto the currently viewed page of the document
   const handlePlaceSeal = (seal: Seal) => {
     if (!canUserUseSeal(currentUser, seal)) {
       showToast('❌ 您没有权限使用此印章，请联系管理员分配授权');
@@ -947,34 +1064,33 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
     }
 
     const paper = docPaperRef.current;
-    const paperWidth = paper ? paper.offsetWidth : 794;
-    const paperHeight = paper ? paper.offsetHeight : 1123;
-    const firstSection = paper?.querySelector('section.docx, .pdf-page-sheet') as HTMLElement | null;
-    const pageWidth = firstSection ? firstSection.offsetWidth : paperWidth;
-    const pageHeight = firstSection ? firstSection.offsetHeight : Math.min(paperHeight, 1123);
-
-    let initialX = Math.round(pageWidth * 0.58);
-    let initialY = Math.round(pageHeight * 0.68);
+    const { targetPage, visTop, visBottom } = getActiveVisiblePageFrame();
+    let currentPageAnchor: { x: number; y: number } | null = null;
 
     if (isPdfViewerActive && pdfPageBoxes.length > 0) {
-      const anchor = findBestPdfAnchor(pdfTextAnchors, 'partyB');
+      const anchor = findBestPdfAnchor(pdfTextAnchors, 'partyB', targetPage.pageIndex);
       if (anchor) {
-        initialX = Math.max(20, Math.round(anchor.x + 12));
-        initialY = Math.max(20, Math.round(anchor.y - 18));
-      } else {
-        const lastBox = pdfPageBoxes[pdfPageBoxes.length - 1];
-        initialX = Math.round(lastBox.left + lastBox.width * 0.58);
-        initialY = Math.round(lastBox.top + lastBox.height * 0.68);
+        currentPageAnchor = {
+          x: Math.round(anchor.x + 12),
+          y: Math.round(anchor.y - 18),
+        };
       }
-    } else {
-      const paperRect = paper?.getBoundingClientRect();
-      const scale = (zoomLevel / 100) || 1;
-      // Search only leaf-level table cells / paragraphs / spans so outer containers are never matched
-      const leafElements = paper
-        ? (Array.from(paper.querySelectorAll('td, p, span')) as HTMLElement[]).filter(
-            (el) => !el.querySelector('table, section') && (el.textContent || '').trim().length <= 120
-          )
-        : [];
+    } else if (paper) {
+      const paperRect = paper.getBoundingClientRect();
+      const scale = zoomLevel / 100 || 1;
+      const isInsideTargetPage = (el: HTMLElement): boolean => {
+        const r = el.getBoundingClientRect();
+        const elCenterY = (r.top - paperRect.top) / scale + (r.height / scale) / 2;
+        return elCenterY >= targetPage.top && elCenterY <= targetPage.top + targetPage.height;
+      };
+
+      // Search only leaf-level table cells / paragraphs / spans inside the active page
+      const leafElements = (Array.from(paper.querySelectorAll('td, p, span')) as HTMLElement[]).filter(
+        (el) =>
+          !el.querySelector('table, section') &&
+          (el.textContent || '').trim().length <= 120 &&
+          isInsideTargetPage(el)
+      );
 
       const bTarget =
         leafElements.find((el) => {
@@ -993,39 +1109,65 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
           return text.includes('盖章处') && !text.includes('甲方');
         });
 
-      if (paper && paperRect && bTarget) {
+      if (bTarget) {
         const dropRect = bTarget.getBoundingClientRect();
-        initialX = Math.max(20, Math.round((dropRect.left - paperRect.left) / scale + 20));
-        initialY = Math.max(20, Math.round((dropRect.top - paperRect.top) / scale + 12));
+        currentPageAnchor = {
+          x: Math.round((dropRect.left - paperRect.left) / scale + 20),
+          y: Math.round((dropRect.top - paperRect.top) / scale + 12),
+        };
       } else {
-        const dropzoneB = paper?.querySelector('#sign-dropzone, #sign-dropzone-party-b, [data-sign-zone="party-b"]') as HTMLElement | null;
-        if (paper && paperRect && dropzoneB) {
+        const dropzones = Array.from(
+          paper.querySelectorAll('#sign-dropzone, #sign-dropzone-party-b, [data-sign-zone="party-b"]')
+        ) as HTMLElement[];
+        const dropzoneB = dropzones.find(isInsideTargetPage) || null;
+        if (dropzoneB) {
           const dropRect = dropzoneB.getBoundingClientRect();
-          initialX = Math.round((dropRect.left - paperRect.left) / scale + ((dropRect.width / scale) - seal.defaultWidth) / 2);
-          initialY = Math.round((dropRect.top - paperRect.top) / scale + ((dropRect.height / scale) - seal.defaultHeight) / 2 + 10);
+          currentPageAnchor = {
+            x: Math.round(
+              (dropRect.left - paperRect.left) / scale + ((dropRect.width / scale) - seal.defaultWidth) / 2
+            ),
+            y: Math.round(
+              (dropRect.top - paperRect.top) / scale + ((dropRect.height / scale) - seal.defaultHeight) / 2 + 10
+            ),
+          };
         }
       }
     }
 
-    // Default placement aligned with Party B signature area
+    const samePageExistingStamps = stampsRef.current
+      .filter((s) => !s.pagingGroupId && s.pageNumber === targetPage.pageIndex + 1)
+      .map((s) => ({ x: s.x, y: s.y }));
+
+    const placement = computeStampPlacementOnPage({
+      targetPage,
+      viewportTopPx: visTop,
+      viewportBottomPx: visBottom,
+      stampWidth: seal.defaultWidth,
+      stampHeight: seal.defaultHeight,
+      anchor: currentPageAnchor,
+      existingStamps: samePageExistingStamps,
+      defaultXRatio: 0.58,
+      defaultYRatio: 0.68,
+    });
+
     const newStamp: PlacedStamp = {
       id: `stamp-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
       sealId: seal.id,
       sealName: seal.name,
       sealType: seal.type,
       imageUrl: seal.imageUrl,
-      x: initialX,
-      y: initialY,
+      x: placement.x,
+      y: placement.y,
       width: seal.defaultWidth,
       height: seal.defaultHeight,
       rotation: Math.round((Math.random() - 0.5) * 6), // subtle organic -3° to +3° tilt
       opacity: 0.95,
-      pageNumber: 1,
+      pageNumber: placement.pageNumber,
       placedByUserId: currentUser.id,
       placedByUserName: currentUser.name,
       placedAt: new Date().toLocaleString(),
       verificationCode: generateVerificationCode(currentDoc.id, seal.id, Date.now()),
-      includeDateStamp: true,
+      includeDateStamp: false,
       dateStampText: new Date().toLocaleDateString('zh-CN', {
         year: 'numeric',
         month: '2-digit',
@@ -1034,23 +1176,49 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
       isSignature: false,
     };
 
-    const nextStamps = [...stamps, newStamp];
+    const nextStamps = [...stampsRef.current, newStamp];
+    stampsRef.current = nextStamps;
     setStamps(nextStamps);
     setSelectedStampId(newStamp.id);
+    setCurrentPageNumber(placement.pageNumber);
     setShowMobileSealDrawer(false);
     if (isMobileMode) {
       setIsRightSidebarOpen(false);
     }
     onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
 
-    showToast(`✓ 已在文档上盖入【${seal.name}】，${isMobileMode ? '手指可直接拖动调整位置' : '可任意拖动微调位置'}`);
+    showToast(
+      `✓ 已在第 ${placement.pageNumber} 页盖入【${seal.name}】，${
+        isMobileMode ? '手指可直接拖动调整位置' : '可任意拖动微调位置'
+      }`
+    );
   };
 
-  // Place handwritten signature onto document
+  // Place handwritten signature onto the currently viewed page
   const handlePlaceSignature = (signatureDataUrl: string) => {
-    const paper = docPaperRef.current;
-    const paperWidth = paper ? paper.offsetWidth : 760;
-    const paperHeight = paper ? paper.offsetHeight : 1040;
+    if (currentDoc.status === 'signed' || currentDoc.status === 'archived') {
+      showToast('⚠️ 当前合同已签署归档，不可修改印章');
+      return;
+    }
+
+    const { targetPage, visTop, visBottom } = getActiveVisiblePageFrame();
+    const sigWidth = 140;
+    const sigHeight = 70;
+    const samePageExisting = stampsRef.current
+      .filter((s) => !s.pagingGroupId && s.pageNumber === targetPage.pageIndex + 1)
+      .map((s) => ({ x: s.x, y: s.y }));
+
+    const placement = computeStampPlacementOnPage({
+      targetPage,
+      viewportTopPx: visTop,
+      viewportBottomPx: visBottom,
+      stampWidth: sigWidth,
+      stampHeight: sigHeight,
+      anchor: null,
+      existingStamps: samePageExisting,
+      defaultXRatio: 0.62,
+      defaultYRatio: 0.74,
+    });
 
     const newSignature: PlacedStamp = {
       id: `sig-${Date.now()}`,
@@ -1058,13 +1226,13 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
       sealName: `${currentUser.name} 手写签名`,
       sealType: 'personal',
       imageUrl: signatureDataUrl,
-      x: Math.round(paperWidth * 0.62),
-      y: Math.round(paperHeight * 0.78),
-      width: 140,
-      height: 70,
+      x: placement.x,
+      y: placement.y,
+      width: sigWidth,
+      height: sigHeight,
       rotation: 0,
       opacity: 0.98,
-      pageNumber: 1,
+      pageNumber: placement.pageNumber,
       placedByUserId: currentUser.id,
       placedByUserName: currentUser.name,
       placedAt: new Date().toLocaleString(),
@@ -1073,10 +1241,13 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
       isSignature: true,
     };
 
-    const nextStamps = [...stamps, newSignature];
+    const nextStamps = [...stampsRef.current, newSignature];
+    stampsRef.current = nextStamps;
     setStamps(nextStamps);
     setSelectedStampId(newSignature.id);
-    showToast(`✓ 已添加签署人【${currentUser.name}】手写签名，可拖拽调整位置`);
+    setCurrentPageNumber(placement.pageNumber);
+    onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
+    showToast(`✓ 已在第 ${placement.pageNumber} 页添加签署人【${currentUser.name}】手写签名，可拖拽调整位置`);
   };
 
   // Dragging logic for placed stamps (both mouse and touch events with window tracking)
@@ -1141,20 +1312,20 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
       const newTargetX = initialX + deltaDocX;
       const newTargetY = initialY + deltaDocY;
 
-      setStamps((prev) => {
-        const dragged = prev.find((s) => s.id === sId);
-        if (dragged?.pagingGroupId) {
-          const pages = getDocumentPageFrames();
-          const pageIdx = dragged.pagingSliceIndex ?? Math.max(0, (dragged.pageNumber || 1) - 1);
-          const page = pages[pageIdx] || pages[0];
-          const usableY = page ? Math.max(1, page.height - dragged.height) : 800;
-          const nextYRatio = page ? (newTargetY - page.top) / usableY : 0.48;
-          return realignPagingSealGroup(prev, dragged.pagingGroupId, pages, {
-            yRatio: nextYRatio,
-          });
-        }
-
-        return prev.map((s) => {
+      const prev = stampsRef.current;
+      const dragged = prev.find((s) => s.id === sId);
+      let nextMoved: PlacedStamp[];
+      if (dragged?.pagingGroupId) {
+        const pages = getDocumentPageFrames();
+        const pageIdx = dragged.pagingSliceIndex ?? Math.max(0, (dragged.pageNumber || 1) - 1);
+        const page = pages[pageIdx] || pages[0];
+        const usableY = page ? Math.max(1, page.height - dragged.height) : 800;
+        const nextYRatio = page ? (newTargetY - page.top) / usableY : 0.48;
+        nextMoved = realignPagingSealGroup(prev, dragged.pagingGroupId, pages, {
+          yRatio: nextYRatio,
+        });
+      } else {
+        nextMoved = prev.map((s) => {
           if (s.id !== sId) return s;
           // Clamp bounds inside paper allowing standard overlap margins
           const clampedX = Math.round(
@@ -1169,7 +1340,9 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
             y: clampedY,
           };
         });
-      });
+      }
+      stampsRef.current = nextMoved;
+      setStamps(nextMoved);
     };
 
     const handleWindowPointerUp = () => {
@@ -1185,11 +1358,16 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
         setTimeout(() => {
           justFinishedDraggingRef.current = false;
         }, 150);
-        // Persist newly dragged stamp coordinates
-        setStamps((latestStamps) => {
-          onUpdateDocumentStamps(currentDoc.id, latestStamps, currentDoc.status, currentDoc.auditHash || '');
-          return latestStamps;
-        });
+        const pages = getDocumentPageFrames();
+        const synced = stampsRef.current.map((s) =>
+          s.id === activeDragRef.current?.stampId && !s.pagingGroupId
+            ? { ...s, pageNumber: resolvePageNumberForStamp(s, pages) }
+            : s
+        );
+        stampsRef.current = synced;
+        setStamps(synced);
+        // Persist newly dragged stamp coordinates outside React updater
+        onUpdateDocumentStamps(currentDoc.id, synced, currentDoc.status, currentDoc.auditHash || '');
       }
 
       activeDragRef.current = null;
@@ -1216,41 +1394,46 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
   // Directional D-pad step move (moves whole paging seal group vertically when a slice is selected)
   const handleStepMove = (dx: number, dy: number) => {
     if (!selectedStampId) return;
-    setStamps((prev) => {
-      const target = prev.find((s) => s.id === selectedStampId);
-      let nextStamps: PlacedStamp[];
-      if (target?.pagingGroupId) {
-        const pages = getDocumentPageFrames();
-        const metrics = getPagingSliceMetrics(target, pages);
-        const avgPageH = pages[0]?.height || 1123;
-        const deltaRatio = dy / Math.max(100, avgPageH - metrics.fullHeight);
-        nextStamps = realignPagingSealGroup(prev, target.pagingGroupId, pages, {
-          yRatio: metrics.yRatio + deltaRatio,
-        });
-      } else {
-        nextStamps = prev.map((s) => {
-          if (s.id !== selectedStampId) return s;
-          return {
-            ...s,
-            x: Math.round(s.x + dx),
-            y: Math.round(s.y + dy),
-          };
-        });
-      }
-      onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
-      return nextStamps;
-    });
+    const prev = stampsRef.current;
+    const target = prev.find((s) => s.id === selectedStampId);
+    const pages = getDocumentPageFrames();
+    let nextStamps: PlacedStamp[];
+    if (target?.pagingGroupId) {
+      const metrics = getPagingSliceMetrics(target, pages);
+      const avgPageH = pages[0]?.height || 1123;
+      const deltaRatio = dy / Math.max(100, avgPageH - metrics.fullHeight);
+      nextStamps = realignPagingSealGroup(prev, target.pagingGroupId, pages, {
+        yRatio: metrics.yRatio + deltaRatio,
+      });
+    } else {
+      nextStamps = prev.map((s) => {
+        if (s.id !== selectedStampId) return s;
+        const moved = {
+          ...s,
+          x: Math.round(s.x + dx),
+          y: Math.round(s.y + dy),
+        };
+        return {
+          ...moved,
+          pageNumber: resolvePageNumberForStamp(moved, pages),
+        };
+      });
+    }
+    stampsRef.current = nextStamps;
+    setStamps(nextStamps);
+    onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
   };
 
-  // Quick preset positioning
+  // Quick preset positioning (page-aware for center/bottomRight, and smart scroll when jumping to global Party A/B zones)
   const handleQuickPreset = (preset: 'partyB' | 'partyA' | 'center' | 'crossPage' | 'bottomRight') => {
     if (!selectedStampId) return;
+    const prev = stampsRef.current;
+    const pages = getDocumentPageFrames();
+
     if (preset === 'crossPage') {
-      const active = stamps.find((s) => s.id === selectedStampId);
+      const active = prev.find((s) => s.id === selectedStampId);
       const sealObj = active ? availableSeals.find((sl) => sl.id === active.sealId) || defaultPagingSeal : defaultPagingSeal;
       if (sealObj) {
-        // Remove the single regular stamp and generate a full multi-page paging seal group
-        const pages = getDocumentPageFrames();
         const res = generatePagingSealSlices({
           seal: sealObj,
           pages,
@@ -1262,12 +1445,13 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
             generateVerificationCode(currentDoc.id, sealObj.id, Date.now() + idx * 17),
         });
         if (res.ok) {
-          const withoutSingle = stamps.filter(
+          const withoutSingle = prev.filter(
             (s) =>
               s.id !== selectedStampId &&
               !(s.pagingGroupId && s.sealId === sealObj.id && s.pagingEdge === pagingEdge)
           );
           const nextStamps = [...withoutSingle, ...res.slices];
+          stampsRef.current = nextStamps;
           setStamps(nextStamps);
           setSelectedStampId(res.slices[0].id);
           onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
@@ -1276,54 +1460,56 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
         }
       }
     }
+
     const paper = docPaperRef.current;
-    const pw = paper ? paper.offsetWidth : 794;
-    const ph = paper ? paper.offsetHeight : 1123;
-
-    // Detect actual signature zone bounding boxes relative to virtual paper if present
     const paperRect = paper?.getBoundingClientRect();
-    const scale = (zoomLevel / 100) || 1;
+    const scale = zoomLevel / 100 || 1;
+    let movedTargetPageNumber: number | null = null;
 
-    setStamps((prev) =>
-      prev.map((s) => {
-        if (s.id !== selectedStampId) return s;
-        let nx = s.x;
-        let ny = s.y;
+    const nextStamps = prev.map((s) => {
+      if (s.id !== selectedStampId) return s;
+      const stampPageIdx = Math.max(
+        0,
+        Math.min(pages.length - 1, (resolvePageNumberForStamp(s, pages) || 1) - 1)
+      );
+      const stampPage = pages[stampPageIdx] || { pageIndex: 0, left: 0, top: 0, width: 794, height: 1123 };
+      let nx = s.x;
+      let ny = s.y;
 
-        if (isPdfViewerActive && pdfPageBoxes.length > 0) {
-          const firstBox = pdfPageBoxes[0];
-          const lastBox = pdfPageBoxes[pdfPageBoxes.length - 1];
-          if (preset === 'partyB') {
-            const anchor = findBestPdfAnchor(pdfTextAnchors, 'partyB');
-            if (anchor) {
-              nx = Math.max(20, Math.round(anchor.x + 12));
-              ny = Math.max(20, Math.round(anchor.y - 18));
-            } else {
-              nx = Math.round(lastBox.left + lastBox.width * 0.58);
-              ny = Math.round(lastBox.top + lastBox.height * 0.72);
-            }
-          } else if (preset === 'partyA') {
-            const anchor = findBestPdfAnchor(pdfTextAnchors, 'partyA');
-            if (anchor) {
-              nx = Math.max(20, Math.round(anchor.x + 12));
-              ny = Math.max(20, Math.round(anchor.y - 18));
-            } else {
-              nx = Math.round(lastBox.left + lastBox.width * 0.16);
-              ny = Math.round(lastBox.top + lastBox.height * 0.72);
-            }
-          } else if (preset === 'center') {
-            nx = Math.round(firstBox.left + (firstBox.width - s.width) / 2);
-            ny = Math.round(firstBox.top + (firstBox.height - s.height) / 2);
-          } else if (preset === 'crossPage') {
-            nx = Math.round(firstBox.left + firstBox.width - s.width * 0.55);
-            ny = Math.round(firstBox.top + firstBox.height * 0.48);
-          } else if (preset === 'bottomRight') {
-            nx = Math.round(lastBox.left + lastBox.width - s.width - 40);
-            ny = Math.round(lastBox.top + lastBox.height - s.height - 40);
+      if (isPdfViewerActive && pdfPageBoxes.length > 0) {
+        if (preset === 'partyB') {
+          const anchor =
+            findBestPdfAnchor(pdfTextAnchors, 'partyB', stampPage.pageIndex) ||
+            findBestPdfAnchor(pdfTextAnchors, 'partyB');
+          if (anchor) {
+            nx = Math.max(20, Math.round(anchor.x + 12));
+            ny = Math.max(20, Math.round(anchor.y - 18));
+          } else {
+            nx = Math.round(stampPage.left + stampPage.width * 0.58);
+            ny = Math.round(stampPage.top + stampPage.height * 0.72);
           }
-          return { ...s, x: nx, y: ny };
+        } else if (preset === 'partyA') {
+          const anchor =
+            findBestPdfAnchor(pdfTextAnchors, 'partyA', stampPage.pageIndex) ||
+            findBestPdfAnchor(pdfTextAnchors, 'partyA');
+          if (anchor) {
+            nx = Math.max(20, Math.round(anchor.x + 12));
+            ny = Math.max(20, Math.round(anchor.y - 18));
+          } else {
+            nx = Math.round(stampPage.left + stampPage.width * 0.16);
+            ny = Math.round(stampPage.top + stampPage.height * 0.72);
+          }
+        } else if (preset === 'center') {
+          nx = Math.round(stampPage.left + (stampPage.width - s.width) / 2);
+          ny = Math.round(stampPage.top + (stampPage.height - s.height) / 2);
+        } else if (preset === 'crossPage') {
+          nx = Math.round(stampPage.left + stampPage.width - s.width * 0.55);
+          ny = Math.round(stampPage.top + stampPage.height * 0.48);
+        } else if (preset === 'bottomRight') {
+          nx = Math.round(stampPage.left + stampPage.width - s.width - 40);
+          ny = Math.round(stampPage.top + stampPage.height - s.height - 40);
         }
-
+      } else {
         const elements = paper
           ? (Array.from(paper.querySelectorAll('td, p, span')) as HTMLElement[]).filter(
               (el) => !el.querySelector('table, section') && (el.textContent || '').trim().length <= 120
@@ -1353,8 +1539,8 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
               nx = Math.round((dropRect.left - paperRect.left) / scale + ((dropRect.width / scale) - s.width) / 2);
               ny = Math.round((dropRect.top - paperRect.top) / scale + ((dropRect.height / scale) - s.height) / 2 + 10);
             } else {
-              nx = Math.round(pw * 0.58);
-              ny = Math.round(ph * 0.74);
+              nx = Math.round(stampPage.left + stampPage.width * 0.58);
+              ny = Math.round(stampPage.top + stampPage.height * 0.74);
             }
           }
         } else if (preset === 'partyA') {
@@ -1374,24 +1560,35 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
               nx = Math.round((dropRect.left - paperRect.left) / scale + ((dropRect.width / scale) - s.width) / 2);
               ny = Math.round((dropRect.top - paperRect.top) / scale + ((dropRect.height / scale) - s.height) / 2 + 10);
             } else {
-              nx = Math.round(pw * 0.16);
-              ny = Math.round(ph * 0.74);
+              nx = Math.round(stampPage.left + stampPage.width * 0.16);
+              ny = Math.round(stampPage.top + stampPage.height * 0.74);
             }
           }
         } else if (preset === 'center') {
-          nx = Math.round((pw - s.width) / 2);
-          ny = Math.round((ph - s.height) / 2);
+          nx = Math.round(stampPage.left + (stampPage.width - s.width) / 2);
+          ny = Math.round(stampPage.top + (stampPage.height - s.height) / 2);
         } else if (preset === 'crossPage') {
-          // Right edge cross-page seal
-          nx = Math.round(pw - s.width * 0.55);
-          ny = Math.round(ph * 0.48);
+          nx = Math.round(stampPage.left + stampPage.width - s.width * 0.55);
+          ny = Math.round(stampPage.top + stampPage.height * 0.48);
         } else if (preset === 'bottomRight') {
-          nx = Math.round(pw - s.width - 40);
-          ny = Math.round(ph - s.height - 40);
+          nx = Math.round(stampPage.left + stampPage.width - s.width - 40);
+          ny = Math.round(stampPage.top + stampPage.height - s.height - 40);
         }
-        return { ...s, x: nx, y: ny };
-      })
-    );
+      }
+
+      const nextPageNum = resolvePageNumberForStamp({ x: nx, y: ny, width: s.width, height: s.height }, pages);
+      if (nextPageNum !== s.pageNumber) {
+        movedTargetPageNumber = nextPageNum;
+      }
+      return { ...s, x: nx, y: ny, pageNumber: nextPageNum };
+    });
+
+    stampsRef.current = nextStamps;
+    setStamps(nextStamps);
+    onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
+    if (movedTargetPageNumber !== null) {
+      scrollToPage(movedTargetPageNumber);
+    }
   };
 
   // Transform controls for selected stamp
@@ -1399,11 +1596,10 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
 
   const updateSelectedStamp = (updates: Partial<PlacedStamp>) => {
     if (!selectedStampId) return;
-    setStamps((prev) => {
-      const next = prev.map((s) => (s.id === selectedStampId ? { ...s, ...updates } : s));
-      onUpdateDocumentStamps(currentDoc.id, next, currentDoc.status, currentDoc.auditHash || '');
-      return next;
-    });
+    const next = stampsRef.current.map((s) => (s.id === selectedStampId ? { ...s, ...updates } : s));
+    stampsRef.current = next;
+    setStamps(next);
+    onUpdateDocumentStamps(currentDoc.id, next, currentDoc.status, currentDoc.auditHash || '');
   };
 
   const handleUpdatePagingGroup = (updates: {
@@ -1415,30 +1611,32 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
   }) => {
     if (!selectedStamp?.pagingGroupId) return;
     const pages = getDocumentPageFrames();
-    const nextStamps = realignPagingSealGroup(stamps, selectedStamp.pagingGroupId, pages, updates);
+    const nextStamps = realignPagingSealGroup(stampsRef.current, selectedStamp.pagingGroupId, pages, updates);
+    stampsRef.current = nextStamps;
     setStamps(nextStamps);
     onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
   };
 
   const handleDeleteStamp = (stampId: string) => {
-    const target = stamps.find((s) => s.id === stampId);
+    const current = stampsRef.current;
+    const target = current.find((s) => s.id === stampId);
     if (target?.pagingGroupId) {
       const total = target.pagingSliceTotal || 1;
-      const nextStamps = removePagingSealGroup(stamps, target.pagingGroupId);
+      const nextStamps = removePagingSealGroup(current, target.pagingGroupId);
+      stampsRef.current = nextStamps;
       setStamps(nextStamps);
       onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
-      if (selectedStampId && stamps.some((s) => s.id === selectedStampId && s.pagingGroupId === target.pagingGroupId)) {
+      if (selectedStampId && current.some((s) => s.id === selectedStampId && s.pagingGroupId === target.pagingGroupId)) {
         setSelectedStampId(null);
       }
       showToast(`已移除整组跨页骑缝章（共 ${total} 页切片）`);
       return;
     }
 
-    setStamps((prev) => {
-      const nextStamps = prev.filter((s) => s.id !== stampId);
-      onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
-      return nextStamps;
-    });
+    const nextStamps = current.filter((s) => s.id !== stampId);
+    stampsRef.current = nextStamps;
+    setStamps(nextStamps);
+    onUpdateDocumentStamps(currentDoc.id, nextStamps, currentDoc.status, currentDoc.auditHash || '');
     if (selectedStampId === stampId) {
       setSelectedStampId(null);
     }
@@ -1686,6 +1884,37 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
             </button>
           )}
 
+          {/* Current Page Indicator & Quick Navigation */}
+          <div
+            data-testid="workspace-page-indicator"
+            className="flex items-center gap-0.5 bg-gray-100 p-1 rounded-lg text-xs shrink-0"
+            title="当前所在文档页（落印将自动加盖在此页）"
+          >
+            <button
+              type="button"
+              onClick={() => scrollToPage(currentPageNumber - 1)}
+              disabled={currentPageNumber <= 1}
+              className="p-1 text-gray-600 hover:text-gray-900 disabled:opacity-35 disabled:cursor-not-allowed"
+              title="上一页"
+              aria-label="上一页"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono text-[11px] px-1 text-gray-700 whitespace-nowrap">
+              {currentPageNumber}/{detectedPageCount}页
+            </span>
+            <button
+              type="button"
+              onClick={() => scrollToPage(currentPageNumber + 1)}
+              disabled={currentPageNumber >= detectedPageCount}
+              className="p-1 text-gray-600 hover:text-gray-900 disabled:opacity-35 disabled:cursor-not-allowed"
+              title="下一页"
+              aria-label="下一页"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
           {/* Zoom controls for canvas */}
           <div className={`${isMobileMode ? 'flex' : 'hidden lg:flex'} items-center gap-0.5 sm:gap-1 bg-gray-100 p-1 rounded-lg text-xs shrink-0`}>
             <button
@@ -1915,7 +2144,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
                 <div className="p-6 text-center border rounded-xl bg-gray-50 text-gray-400 text-xs">
                   <Lock className="w-8 h-8 text-gray-300 mx-auto mb-2" />
                   <p className="font-semibold text-gray-600">暂无分配印章权限</p>
-                  <p className="text-[11px] text-gray-400 mt-1">请切换至管理员账号或联系管理员授权</p>
+                  <p className="text-[11px] text-gray-400 mt-1">请联系管理员分配印章权限，或退出后使用已授权账号登录</p>
                   <button
                     onClick={onSwitchToSealsTab}
                     className="mt-3 text-red-600 font-bold hover:underline"
@@ -2102,6 +2331,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
         {/* Center: Interactive Document Canvas Area */}
         <main
           ref={paperContainerRef}
+          onScroll={syncCurrentPageFromViewport}
           className={`flex-1 overflow-auto p-3 sm:p-4 md:p-8 flex flex-col items-start relative select-none min-w-0 bg-slate-100/70 ${
             isMobileMode ? 'pb-24' : ''
           }`}
@@ -2120,18 +2350,22 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
             </button>
           )}
 
-          {/* Outer scaled container ensures landscape Excel / wide PDF / scaled mobile sheets fit cleanly without clipping */}
+          {/* Outer scaled container ensures landscape Excel / wide PDF / scaled mobile sheets fit cleanly without clipping or ghost void */}
           <div
             className="my-2 mx-auto shrink-0"
             style={
-              zoomLevel < 100
+              zoomLevel !== 100
                 ? {
                     width: `${Math.round(
                       (isPdfViewerActive && pdfPageBoxes.length > 0
                         ? Math.max(...pdfPageBoxes.map((b) => b.width))
-                        : 794) *
+                        : docPaperRef.current?.offsetWidth || 794) *
                         (zoomLevel / 100)
                     )}px`,
+                    height:
+                      paperUnscaledHeight > 0
+                        ? `${Math.round(paperUnscaledHeight * (zoomLevel / 100))}px`
+                        : undefined,
                   }
                 : undefined
             }
@@ -2444,7 +2678,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
                   )}
                 </div>
                 <div className="flex items-center justify-between text-[10px] text-gray-400 font-mono mt-0.5">
-                  <span>当前坐标：({selectedStamp.x}, {selectedStamp.y})</span>
+                  <span>第 {selectedStamp.pageNumber} 页 · 坐标 ({selectedStamp.x}, {selectedStamp.y})</span>
                   <span>加盖人：{selectedStamp.placedByUserName}</span>
                 </div>
               </div>

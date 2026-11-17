@@ -5,22 +5,24 @@ import {
   generateSquarePersonalSealSvg,
   svgToDataUrl,
 } from '../utils/sealSvgGenerator.ts';
+import {
+  buildDefaultAdminUser,
+  hashPassword,
+} from '../utils/authCore.ts';
 
 export const INITIAL_USERS: User[] = [
-  {
-    id: 'user-admin',
-    name: '张建国',
-    role: 'admin',
-    title: '总经理 / 系统管理员',
-    department: '总经办',
-    email: 'zhang.jg@huachuang.com',
-    phone: '138 0013 8000',
-    avatar: '👨‍💼',
-    authorizedSealIds: ['seal-company', 'seal-contract', 'seal-finance', 'seal-legal-zhang', 'seal-personal-li'],
-    createdAt: '2026-01-01',
-  },
+  buildDefaultAdminUser([
+    'seal-company',
+    'seal-contract',
+    'seal-finance',
+    'seal-legal-zhang',
+    'seal-personal-li',
+  ]),
   {
     id: 'user-finance',
+    username: 'liyaqing',
+    passwordHash: hashPassword('hc2026!fin', 'init_fin_v1'),
+    status: 'active',
     name: '李雅晴',
     role: 'signer',
     title: '财务部经理',
@@ -33,6 +35,9 @@ export const INITIAL_USERS: User[] = [
   },
   {
     id: 'user-legal',
+    username: 'wangzhenhua',
+    passwordHash: hashPassword('hc2026!leg', 'init_leg_v1'),
+    status: 'active',
     name: '王振华',
     role: 'signer',
     title: '法务合规专员',
@@ -45,6 +50,9 @@ export const INITIAL_USERS: User[] = [
   },
   {
     id: 'user-sales',
+    username: 'chenzhipeng',
+    passwordHash: hashPassword('hc2026!sal', 'init_sal_v1'),
+    status: 'active',
     name: '陈志鹏',
     role: 'signer',
     title: '销售总监',
@@ -57,6 +65,9 @@ export const INITIAL_USERS: User[] = [
   },
   {
     id: 'user-audit',
+    username: 'zhaofeng',
+    passwordHash: hashPassword('hc2026!aud', 'init_aud_v1'),
+    status: 'active',
     name: '赵风',
     role: 'auditor',
     title: '内控审计主管',

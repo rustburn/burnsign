@@ -4,6 +4,7 @@ import { Shield, Upload, Sparkles, Plus, Check, Clock, Eye, AlertTriangle, Users
 import { SealUploadModal } from './SealUploadModal.tsx';
 import { SealGeneratorModal } from './SealGeneratorModal.tsx';
 import { processSealImageDetailed } from '../utils/imageProcessing.ts';
+import { pxToMm } from '../utils/sealSizeCore.ts';
 
 interface SealManagementViewProps {
   seals: Seal[];
@@ -194,6 +195,13 @@ export const SealManagementView: React.FC<SealManagementViewProps> = ({
                         <AlertTriangle className="w-3.5 h-3.5 text-amber-500" /> 未被授权
                       </span>
                     )}
+                  </div>
+
+                  <div className="flex items-center justify-between py-1">
+                    <span className="text-gray-500">默认落印尺寸：</span>
+                    <span className="text-gray-700 font-mono font-semibold">
+                      {seal.defaultWidth}×{seal.defaultHeight}px ({pxToMm(seal.defaultWidth)}×{pxToMm(seal.defaultHeight)}mm)
+                    </span>
                   </div>
 
                   <div className="flex items-center justify-between py-1">

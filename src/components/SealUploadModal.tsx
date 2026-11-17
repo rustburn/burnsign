@@ -7,6 +7,20 @@ import {
   renderPdfFirstPageToDataUrl,
   type SealExtractionMode,
 } from '../utils/imageProcessing.ts';
+import {
+  SEAL_MIN_PX,
+  SEAL_MAX_PX,
+  SEAL_MIN_MM,
+  SEAL_MAX_MM,
+  A4_WIDTH_PX,
+  PX_PER_MM,
+  SEAL_SIZE_PRESETS,
+  clampSealDimension,
+  pxToMm,
+  mmToPx,
+  getRecommendedSealSize,
+  resizeSealDimensions,
+} from '../utils/sealSizeCore.ts';
 
 interface SealUploadModalProps {
   isOpen: boolean;
@@ -38,8 +52,6 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
   } | null>(null);
   const [sealName, setSealName] = useState<string>('');
   const [sealType, setSealType] = useState<SealType>('company');
-  const [ownerOrg, setOwnerOrg] = useState<string>('北京华创数字科技有限公司');
-  const [securityCode, setSecurityCode] = useState<string>(generateSecurityCode);
   const [autoRemoveBg, setAutoRemoveBg] = useState<boolean>(true);
   const [autoCrop, setAutoCrop] = useState<boolean>(true);
   const [extractionMode, setExtractionMode] = useState<SealExtractionMode>('red-ink');
@@ -48,6 +60,19 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [authorizedUserIds, setAuthorizedUserIds] = useState<string[]>([currentUserId]);
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [defaultWidth, setDefaultWidth] = useState<number>(155);
+  const [defaultHeight, setDefaultHeight] = useState<number>(155);
+  const [lockAspectRatio, setLockAspectRatio] = useState<boolean>(true);
+  const [sizeUnit, setSizeUnit] = useState<'mm' | 'px'>('mm');
+  const [widthDraft, setWidthDraft] = useState<string>('41');
+  const [heightDraft, setHeightDraft] = useState<string>('41');
+  const [hasManualSize, setHasManualSize] = useState<boolean>(false);
+  const [naturalAspectRatio, setNaturalAspectRatio] = useState<number>(1);
+
+  const syncSizeDrafts = (wPx: number, hPx: number, unit: 'mm' | 'px' = sizeUnit) => {
+    setWidthDraft(String(unit === 'mm' ? Math.round(pxToMm(wPx)) : Math.round(wPx)));
+    setHeightDraft(String(unit === 'mm' ? Math.round(pxToMm(hPx)) : Math.round(hPx)));
+  };
 
   if (!isOpen) return null;
 
@@ -56,9 +81,15 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
     setProcessedUrl('');
     setProcessedMeta(null);
     setSealName('');
-    setSecurityCode(generateSecurityCode());
+    setSealType('company');
     setErrorMsg('');
     setIsProcessing(false);
+    setDefaultWidth(155);
+    setDefaultHeight(155);
+    setLockAspectRatio(true);
+    setHasManualSize(false);
+    setNaturalAspectRatio(1);
+    syncSizeDrafts(155, 155, sizeUnit);
   };
 
   const handleClose = () => {
@@ -94,9 +125,41 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
           foregroundPixels: result.foregroundPixels,
           wasCropped: result.wasCropped,
         });
+        if (result.width > 0 && result.height > 0) {
+          const ratio = result.height / result.width;
+          setNaturalAspectRatio(ratio);
+          if (!hasManualSize) {
+            const rec = getRecommendedSealSize(sealType, result.width, result.height);
+            setDefaultWidth(rec.width);
+            setDefaultHeight(rec.height);
+            syncSizeDrafts(rec.width, rec.height);
+          } else if (lockAspectRatio) {
+            const nextH = clampSealDimension(defaultWidth * ratio);
+            setDefaultHeight(nextH);
+            syncSizeDrafts(defaultWidth, nextH);
+          }
+        }
       } else {
         setProcessedUrl(raw);
         setProcessedMeta(null);
+        const img = new Image();
+        img.onload = () => {
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            const ratio = img.naturalHeight / img.naturalWidth;
+            setNaturalAspectRatio(ratio);
+            if (!hasManualSize) {
+              const rec = getRecommendedSealSize(sealType, img.naturalWidth, img.naturalHeight);
+              setDefaultWidth(rec.width);
+              setDefaultHeight(rec.height);
+              syncSizeDrafts(rec.width, rec.height);
+            } else if (lockAspectRatio) {
+              const nextH = clampSealDimension(defaultWidth * ratio);
+              setDefaultHeight(nextH);
+              syncSizeDrafts(defaultWidth, nextH);
+            }
+          }
+        };
+        img.src = raw;
       }
     } catch (err) {
       console.error(err);
@@ -181,6 +244,91 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
     }
   };
 
+  const handleDimensionDraftChange = (rawText: string, axis: 'width' | 'height') => {
+    if (axis === 'width') {
+      setWidthDraft(rawText);
+    } else {
+      setHeightDraft(rawText);
+    }
+    if (rawText.trim() === '') return;
+    const parsed = Number(rawText);
+    if (!Number.isFinite(parsed) || parsed <= 0) return;
+
+    const rawPx = sizeUnit === 'mm' ? parsed * PX_PER_MM : parsed;
+    if (rawPx < SEAL_MIN_PX) return; // wait for multi-digit input (e.g. typing "4" -> "42") before clamping
+
+    const resized = resizeSealDimensions({
+      value: rawPx,
+      axis,
+      currentWidth: defaultWidth,
+      currentHeight: defaultHeight,
+      aspectRatio: naturalAspectRatio,
+      lockAspectRatio,
+    });
+    setHasManualSize(true);
+    setDefaultWidth(resized.width);
+    setDefaultHeight(resized.height);
+    if (lockAspectRatio) {
+      if (axis === 'width') {
+        setHeightDraft(
+          String(sizeUnit === 'mm' ? Math.round(pxToMm(resized.height)) : resized.height)
+        );
+      } else {
+        setWidthDraft(
+          String(sizeUnit === 'mm' ? Math.round(pxToMm(resized.width)) : resized.width)
+        );
+      }
+    }
+  };
+
+  const handleDimensionBlur = (axis: 'width' | 'height') => {
+    const rawText = axis === 'width' ? widthDraft : heightDraft;
+    const parsed = Number(rawText);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      syncSizeDrafts(defaultWidth, defaultHeight);
+      return;
+    }
+    const targetPx = sizeUnit === 'mm' ? mmToPx(parsed) : clampSealDimension(parsed);
+    const resized = resizeSealDimensions({
+      value: targetPx,
+      axis,
+      currentWidth: defaultWidth,
+      currentHeight: defaultHeight,
+      aspectRatio: naturalAspectRatio,
+      lockAspectRatio,
+    });
+    setHasManualSize(true);
+    setDefaultWidth(resized.width);
+    setDefaultHeight(resized.height);
+    syncSizeDrafts(resized.width, resized.height);
+  };
+
+  const handleApplySizePreset = (presetWidthPx: number, presetHeightPx: number) => {
+    setHasManualSize(true);
+    const nextW = clampSealDimension(presetWidthPx);
+    const nextH =
+      lockAspectRatio && processedMeta && processedMeta.width > 0 && processedMeta.height > 0
+        ? clampSealDimension(presetWidthPx * naturalAspectRatio)
+        : clampSealDimension(presetHeightPx);
+    setDefaultWidth(nextW);
+    setDefaultHeight(nextH);
+    syncSizeDrafts(nextW, nextH);
+  };
+
+  const handleSealTypeChange = (nextType: SealType) => {
+    setSealType(nextType);
+    if (!hasManualSize) {
+      const rec = getRecommendedSealSize(
+        nextType,
+        processedMeta?.width,
+        processedMeta?.height
+      );
+      setDefaultWidth(rec.width);
+      setDefaultHeight(rec.height);
+      syncSizeDrafts(rec.width, rec.height);
+    }
+  };
+
   const handleSave = () => {
     if (!processedUrl) {
       setErrorMsg('请先上传印章图片或 A4 扫描件');
@@ -191,28 +339,18 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
       return;
     }
 
-    const baseWidth = sealType === 'legal' || sealType === 'personal' ? 100 : 155;
-    let computedHeight =
-      sealType === 'legal' || sealType === 'personal'
-        ? 100
-        : sealType === 'contract' || sealType === 'finance'
-        ? 115
-        : 155;
-
-    if (processedMeta && processedMeta.width > 0 && processedMeta.height > 0) {
-      const aspect = processedMeta.height / processedMeta.width;
-      computedHeight = Math.max(48, Math.min(240, Math.round(baseWidth * aspect)));
-    }
+    const finalWidth = clampSealDimension(defaultWidth);
+    const finalHeight = clampSealDimension(defaultHeight);
 
     onSaveSeal({
       name: sealName.trim(),
       type: sealType,
       imageUrl: processedUrl,
-      securityCode: securityCode.trim(),
-      ownerOrg: ownerOrg.trim(),
+      securityCode: generateSecurityCode(),
+      ownerOrg: '',
       isTransparent: autoRemoveBg,
-      defaultWidth: baseWidth,
-      defaultHeight: computedHeight,
+      defaultWidth: finalWidth,
+      defaultHeight: finalHeight,
       authorizedUserIds,
       createdBy: currentUserId,
       status: 'active',
@@ -482,7 +620,7 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
               <label className="block text-xs font-bold text-gray-700 mb-1">印章类型</label>
               <select
                 value={sealType}
-                onChange={(e) => setSealType(e.target.value as SealType)}
+                onChange={(e) => handleSealTypeChange(e.target.value as SealType)}
                 className="w-full px-3 py-2 border rounded-lg text-xs focus:ring-2 focus:ring-red-500 focus:border-red-500"
               >
                 <option value="company">企业法定公章 (Round)</option>
@@ -493,26 +631,182 @@ export const SealUploadModal: React.FC<SealUploadModalProps> = ({
                 <option value="custom">业务自定义印章</option>
               </select>
             </div>
+          </div>
 
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">所属机构/企业名称</label>
-              <input
-                type="text"
-                value={ownerOrg}
-                onChange={(e) => setOwnerOrg(e.target.value)}
-                className="w-full px-3 py-2 border rounded-lg text-xs focus:ring-2 focus:ring-red-500 focus:border-red-500"
-              />
+          {/* Default Seal Size Specification (A4 落印默认尺寸) */}
+          <div
+            data-testid="seal-upload-size-panel"
+            className="p-3.5 rounded-xl border border-amber-200/90 bg-amber-50/40 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-xs font-bold text-gray-900">
+                  指定落印大小尺寸 (A4 页面标准比例)
+                </span>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  设定该印章加盖到合同时的默认物理大小与宽高像素
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="inline-flex rounded-lg border border-gray-200 bg-white p-0.5 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    data-testid="seal-size-unit-mm"
+                    onClick={() => {
+                      setSizeUnit('mm');
+                      syncSizeDrafts(defaultWidth, defaultHeight, 'mm');
+                    }}
+                    className={`px-2 py-0.5 rounded-md transition-colors ${
+                      sizeUnit === 'mm' ? 'bg-red-600 text-white' : 'text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    毫米 mm
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="seal-size-unit-px"
+                    onClick={() => {
+                      setSizeUnit('px');
+                      syncSizeDrafts(defaultWidth, defaultHeight, 'px');
+                    }}
+                    className={`px-2 py-0.5 rounded-md transition-colors ${
+                      sizeUnit === 'px' ? 'bg-red-600 text-white' : 'text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    像素 px
+                  </button>
+                </div>
+                <label className="flex items-center gap-1 text-[11px] font-medium text-gray-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={lockAspectRatio}
+                    onChange={(e) => {
+                      const nextLock = e.target.checked;
+                      setLockAspectRatio(nextLock);
+                      if (nextLock) {
+                        const nextH = clampSealDimension(defaultWidth * naturalAspectRatio);
+                        setDefaultHeight(nextH);
+                        syncSizeDrafts(defaultWidth, nextH);
+                      }
+                    }}
+                    className="rounded text-red-600 focus:ring-red-500"
+                  />
+                  <span>等比锁定</span>
+                </label>
+              </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">印章防伪注册编码</label>
-              <input
-                type="text"
-                value={securityCode}
-                onChange={(e) => setSecurityCode(e.target.value)}
-                placeholder="13位或16位官方备案编码"
-                className="w-full px-3 py-2 border rounded-lg text-xs font-mono focus:ring-2 focus:ring-red-500 focus:border-red-500"
-              />
+            {/* Quick National Standard Size Presets */}
+            <div className="flex flex-wrap gap-1.5">
+              {SEAL_SIZE_PRESETS.map((preset) => {
+                const isActive =
+                  Math.abs(defaultWidth - preset.widthPx) <= 2 &&
+                  Math.abs(defaultHeight - preset.heightPx) <= 2;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`seal-size-preset-${preset.id}`}
+                    onClick={() => handleApplySizePreset(preset.widthPx, preset.heightPx)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                      isActive
+                        ? 'bg-red-600 text-white border-red-600'
+                        : 'bg-white text-gray-700 border-gray-200 hover:border-red-300 hover:text-red-700'
+                    }`}
+                  >
+                    {preset.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Numeric Width/Height Inputs & Slider */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <div>
+                <label
+                  htmlFor="seal-upload-width-input"
+                  className="block text-[11px] font-semibold text-gray-700 mb-1"
+                >
+                  印章宽度 ({sizeUnit})
+                </label>
+                <input
+                  id="seal-upload-width-input"
+                  data-testid="seal-upload-width-input"
+                  type="number"
+                  min={sizeUnit === 'mm' ? SEAL_MIN_MM : SEAL_MIN_PX}
+                  max={sizeUnit === 'mm' ? SEAL_MAX_MM : SEAL_MAX_PX}
+                  step={1}
+                  value={widthDraft}
+                  onChange={(e) => handleDimensionDraftChange(e.target.value, 'width')}
+                  onBlur={() => handleDimensionBlur('width')}
+                  className="w-full px-2.5 py-1.5 border border-gray-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="seal-upload-height-input"
+                  className="block text-[11px] font-semibold text-gray-700 mb-1"
+                >
+                  印章高度 ({sizeUnit})
+                </label>
+                <input
+                  id="seal-upload-height-input"
+                  data-testid="seal-upload-height-input"
+                  type="number"
+                  min={sizeUnit === 'mm' ? SEAL_MIN_MM : SEAL_MIN_PX}
+                  max={sizeUnit === 'mm' ? SEAL_MAX_MM : SEAL_MAX_PX}
+                  step={1}
+                  value={heightDraft}
+                  onChange={(e) => handleDimensionDraftChange(e.target.value, 'height')}
+                  onBlur={() => handleDimensionBlur('height')}
+                  className="w-full px-2.5 py-1.5 border border-gray-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] text-gray-600 mb-1">
+                  <span>快速缩放</span>
+                  <span className="font-mono font-bold text-red-700">
+                    {defaultWidth}×{defaultHeight}px
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={SEAL_MIN_PX}
+                  max={280}
+                  value={Math.min(280, defaultWidth)}
+                  onChange={(e) => {
+                    const nextPx = Number(e.target.value);
+                    const resized = resizeSealDimensions({
+                      value: nextPx,
+                      axis: 'width',
+                      currentWidth: defaultWidth,
+                      currentHeight: defaultHeight,
+                      aspectRatio: naturalAspectRatio,
+                      lockAspectRatio,
+                    });
+                    setHasManualSize(true);
+                    setDefaultWidth(resized.width);
+                    setDefaultHeight(resized.height);
+                    syncSizeDrafts(resized.width, resized.height);
+                  }}
+                  className="w-full accent-red-600"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-gray-600 border-t border-amber-200/60">
+              <span>
+                实体尺寸换算：约{' '}
+                <strong className="text-gray-900 font-mono">
+                  {pxToMm(defaultWidth)} × {pxToMm(defaultHeight)} mm
+                </strong>{' '}
+                （A4 页宽占比约 {Math.round((defaultWidth / A4_WIDTH_PX) * 100)}%）
+              </span>
+              <span className="font-mono text-gray-500">
+                画布默认：{defaultWidth} × {defaultHeight} px
+              </span>
             </div>
           </div>
 
