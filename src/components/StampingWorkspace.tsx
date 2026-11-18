@@ -49,10 +49,12 @@ import {
   buildVirtualPageFrames,
   generatePagingSealSlices,
   getPagingSliceMetrics,
+  normalizeMultiPageFrames,
   realignPagingSealGroup,
   removePagingSealGroup,
   type PageFrame,
 } from '../utils/pagingSealCore.ts';
+import { SEAL_MIN_PX, SEAL_MAX_PX } from '../utils/sealSizeCore.ts';
 import {
   computeStampPlacementOnPage,
   detectActivePageFrame,
@@ -862,7 +864,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
       if (sheetEls.length > 0) {
         const paperRect = paper.getBoundingClientRect();
         const scale = zoomLevel / 100 || 1;
-        return sheetEls.map((el, idx) => {
+        const domFrames = sheetEls.map((el, idx) => {
           let cur: HTMLElement | null = el;
           let offLeft = 0;
           let offTop = 0;
@@ -889,14 +891,15 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
             height: Math.round(r.height / scale) || el.offsetHeight || 1123,
           };
         });
+        return normalizeMultiPageFrames(domFrames, currentDoc?.pageCount);
       }
 
       const paperW = paper.offsetWidth || 794;
       const paperH = paper.offsetHeight || 1123;
-      return buildVirtualPageFrames(paperW, paperH, 1123);
+      return normalizeMultiPageFrames(buildVirtualPageFrames(paperW, paperH, 1123), currentDoc?.pageCount);
     }
 
-    return buildVirtualPageFrames(794, Math.max(1123, (currentDoc?.pageCount || 1) * 1123), 1123);
+    return buildVirtualPageFrames(794, Math.max(1123, (currentDoc?.pageCount || 1) * 1123), 1123, 24);
   };
 
   // Refresh displayed page count whenever document content / rendered PDF pages change
@@ -1037,11 +1040,20 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
     const effectiveEdge = edgeOverride || pagingEdge;
     const effectiveY = typeof yRatioOverride === 'number' ? yRatioOverride : pagingYRatio;
 
+    const activeSameSealStamp =
+      selectedStampId
+        ? stampsRef.current.find(
+            (s) => s.id === selectedStampId && !s.pagingGroupId && s.sealId === targetSeal.id
+          )
+        : undefined;
+
     const result = generatePagingSealSlices({
       seal: targetSeal,
       pages,
       edge: effectiveEdge,
       yRatio: effectiveY,
+      widthOverride: activeSameSealStamp?.width,
+      heightOverride: activeSameSealStamp?.height,
       placedByUserId: currentUser.id,
       placedByUserName: currentUser.name,
       verificationCodeFactory: (idx) =>
@@ -1460,6 +1472,8 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
           pages,
           edge: pagingEdge,
           yRatio: pagingYRatio,
+          widthOverride: active && !active.pagingGroupId ? active.width : undefined,
+          heightOverride: active && !active.pagingGroupId ? active.height : undefined,
           placedByUserId: currentUser.id,
           placedByUserName: currentUser.name,
           verificationCodeFactory: (idx) =>
@@ -2440,6 +2454,9 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
               <PdfPagesViewer
                 docId={currentDoc.id}
                 pdfBytes={activePdfBytes}
+                onPageBoxesInitialized={(boxes) => {
+                  setPdfPageBoxes((prev) => (prev.length === boxes.length ? prev : boxes));
+                }}
                 onPagesRendered={(boxes, anchors) => {
                   setPdfPageBoxes(boxes);
                   setPdfTextAnchors(anchors);
@@ -2496,8 +2513,19 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
               const sliceSpan = isPagingSlice
                 ? Math.max(0.01, stamp.pagingSliceEndRatio! - stamp.pagingSliceStartRatio!)
                 : 1;
-              const reconstructedFullW = isPagingSlice ? Math.round(stamp.width / sliceSpan) : stamp.width;
-              const sliceOffsetX = isPagingSlice ? -Math.round(stamp.pagingSliceStartRatio! * reconstructedFullW) : 0;
+              const reconstructedFullW = isPagingSlice
+                ? typeof stamp.pagingFullWidth === 'number' && stamp.pagingFullWidth > 0
+                  ? stamp.pagingFullWidth
+                  : Number((stamp.width / sliceSpan).toFixed(2))
+                : stamp.width;
+              const reconstructedFullH = isPagingSlice
+                ? typeof stamp.pagingFullHeight === 'number' && stamp.pagingFullHeight > 0
+                  ? stamp.pagingFullHeight
+                  : stamp.height
+                : stamp.height;
+              const sliceOffsetX = isPagingSlice
+                ? -Number((stamp.pagingSliceStartRatio! * reconstructedFullW).toFixed(2))
+                : 0;
 
               return (
                 <div
@@ -2575,7 +2603,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
                           style={{
                             left: `${sliceOffsetX}px`,
                             width: `${reconstructedFullW}px`,
-                            height: `${stamp.height}px`,
+                            height: `${reconstructedFullH}px`,
                             mixBlendMode: 'multiply',
                           }}
                         />
@@ -2780,9 +2808,9 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
                             </div>
                             <input
                               type="range"
-                              min="100"
-                              max="220"
-                              value={Math.max(100, Math.min(220, metrics.fullWidth))}
+                              min={SEAL_MIN_PX}
+                              max={SEAL_MAX_PX}
+                              value={Math.max(SEAL_MIN_PX, Math.min(SEAL_MAX_PX, metrics.fullWidth))}
                               onChange={(e) => {
                                 const w = Number(e.target.value);
                                 handleUpdatePagingGroup({
@@ -2992,9 +3020,9 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
                     </div>
                     <input
                       type="range"
-                      min="60"
-                      max="220"
-                      value={selectedStamp.width}
+                      min={SEAL_MIN_PX}
+                      max={SEAL_MAX_PX}
+                      value={Math.max(SEAL_MIN_PX, Math.min(SEAL_MAX_PX, selectedStamp.width))}
                       onChange={(e) => {
                         const w = Number(e.target.value);
                         const ratio = selectedStamp.height / selectedStamp.width;

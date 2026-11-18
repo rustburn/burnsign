@@ -1,6 +1,6 @@
 import html2canvas from 'html2canvas-pro';
 import { PDFDocument, degrees } from 'pdf-lib';
-import { DocumentItem, PlacedStamp } from '../types/index.ts';
+import type { DocumentItem, PlacedStamp } from '../types/index.ts';
 import { base64ToUint8Array } from './documentParser.ts';
 import { mapStampToPdfPages, type RenderedPageBox } from './pdfStamperCore.ts';
 
@@ -58,11 +58,11 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
 export async function renderStampToPngBytes(
   stamp: PlacedStamp
 ): Promise<{ pngBytes: Uint8Array; logicalWidth: number; logicalHeight: number }> {
-  const scale = 4;
+  const scale = stamp.width < 12 ? 8 : 4;
   const hasDate = Boolean(stamp.includeDateStamp && stamp.dateStampText);
   const dateBlockHeight = hasDate ? 16 : 0;
-  const logicalWidth = Math.max(1, Math.round(stamp.width));
-  const logicalHeight = Math.max(1, Math.round(stamp.height + dateBlockHeight));
+  const logicalWidth = Math.max(1, Number(stamp.width.toFixed(2)));
+  const logicalHeight = Math.max(1, Number((stamp.height + dateBlockHeight).toFixed(2)));
 
   const isPagingSlice =
     typeof stamp.pagingSliceStartRatio === 'number' &&
@@ -70,8 +70,8 @@ export async function renderStampToPngBytes(
     stamp.pagingSliceEndRatio > stamp.pagingSliceStartRatio;
 
   const canvas = document.createElement('canvas');
-  canvas.width = logicalWidth * scale;
-  canvas.height = logicalHeight * scale;
+  canvas.width = Math.max(1, Math.round(logicalWidth * scale));
+  canvas.height = Math.max(1, Math.round(logicalHeight * scale));
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error('无法创建印章合成画布上下文');
@@ -102,9 +102,16 @@ export async function renderStampToPngBytes(
     const startRatio = Math.max(0, Math.min(1, stamp.pagingSliceStartRatio!));
     const endRatio = Math.max(startRatio + 0.005, Math.min(1, stamp.pagingSliceEndRatio!));
     const span = endRatio - startRatio;
-    const fullLogicalW = Math.max(1, Math.round(stamp.width / span));
-    const fullBoxW = fullLogicalW * scale;
-    const fullBoxH = Math.max(1, Math.round(stamp.height * scale));
+    const fullLogicalW =
+      typeof stamp.pagingFullWidth === 'number' && Number.isFinite(stamp.pagingFullWidth) && stamp.pagingFullWidth > 0
+        ? stamp.pagingFullWidth
+        : Math.max(1, stamp.width / span);
+    const fullLogicalH =
+      typeof stamp.pagingFullHeight === 'number' && Number.isFinite(stamp.pagingFullHeight) && stamp.pagingFullHeight > 0
+        ? stamp.pagingFullHeight
+        : Math.max(1, stamp.height);
+    const fullBoxW = Math.max(1, Math.round(fullLogicalW * scale));
+    const fullBoxH = Math.max(1, Math.round(fullLogicalH * scale));
 
     const fullCanvas = document.createElement('canvas');
     fullCanvas.width = fullBoxW;
@@ -119,9 +126,9 @@ export async function renderStampToPngBytes(
       fullCtx.drawImage(img, drawX, drawY, drawW, drawH);
       knockOutNearWhite(fullCanvas, fullCtx, fullBoxH);
 
-      const sx = Math.max(0, Math.round(startRatio * fullBoxW));
-      const sw = Math.max(1, Math.min(fullBoxW - sx, Math.round(span * fullBoxW)));
-      ctx.drawImage(fullCanvas, sx, 0, sw, fullBoxH, 0, 0, canvas.width, fullBoxH);
+      const sx = Math.max(0, startRatio * fullBoxW);
+      const sw = Math.max(0.5, Math.min(fullBoxW - sx, span * fullBoxW));
+      ctx.drawImage(fullCanvas, sx, 0, sw, fullBoxH, 0, 0, canvas.width, Math.max(1, Math.round(stamp.height * scale)));
     }
   } else {
     const boxW = stamp.width * scale;

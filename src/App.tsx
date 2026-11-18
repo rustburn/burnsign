@@ -6,12 +6,6 @@ import {
   AuditRecord,
   PlacedStamp,
 } from './types/index.ts';
-import {
-  INITIAL_USERS,
-  INITIAL_SEALS,
-  INITIAL_DOCUMENTS,
-  INITIAL_AUDIT_LOGS,
-} from './data/mockData.ts';
 import { Header } from './components/Header.tsx';
 import { MobileBottomNav } from './components/MobileBottomNav.tsx';
 import { StampingWorkspace } from './components/StampingWorkspace.tsx';
@@ -22,6 +16,7 @@ import {
   AUTH_SESSION_STORAGE_KEY,
   PendingUserSyncState,
   authenticateUser,
+  buildDefaultAdminUser,
   createAuthSessionRecord,
   ensureBootstrapUsers,
   hashPassword,
@@ -306,6 +301,7 @@ export default function App() {
 
   // Users state
   const [users, setUsers] = useState<User[]>(() => {
+    const defaultUsers = [buildDefaultAdminUser([])];
     const parsed = safeJsonParseArray<User>(
       (() => {
         try {
@@ -314,23 +310,24 @@ export default function App() {
           return null;
         }
       })(),
-      INITIAL_USERS,
+      defaultUsers,
       normalizeUserRecord
     );
-    return ensureBootstrapUsers(parsed.length > 0 ? parsed : INITIAL_USERS).users;
+    return ensureBootstrapUsers(parsed.length > 0 ? parsed : defaultUsers).users;
   });
 
   // Strictly require an authenticated session
   const [authenticatedUserId, setAuthenticatedUserId] = useState<string | null>(() => {
     try {
       const rawSession = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+      const defaultUsers = [buildDefaultAdminUser([])];
       const parsedUsers = safeJsonParseArray<User>(
         localStorage.getItem('signcraft_users'),
-        INITIAL_USERS,
+        defaultUsers,
         normalizeUserRecord
       );
       const bootstrapped = ensureBootstrapUsers(
-        parsedUsers.length > 0 ? parsedUsers : INITIAL_USERS
+        parsedUsers.length > 0 ? parsedUsers : defaultUsers
       ).users;
       const resolved = resolveAuthenticatedUserFromSession(rawSession, bootstrapped);
       return resolved ? resolved.id : null;
@@ -349,12 +346,12 @@ export default function App() {
     try {
       const parsed = safeJsonParseArray<Seal>(
         localStorage.getItem('signcraft_seals'),
-        INITIAL_SEALS,
+        [],
         normalizeSealRecord
       );
-      return parsed.length > 0 ? parsed : INITIAL_SEALS;
+      return parsed;
     } catch {
-      return INITIAL_SEALS;
+      return [];
     }
   });
 
@@ -365,18 +362,13 @@ export default function App() {
       if (saved) {
         const parsed = safeJsonParseArray<DocumentItem>(
           saved,
-          INITIAL_DOCUMENTS,
+          [],
           normalizeDocumentRecord
         );
         const pendingDoc = loadPendingDocSync();
         const deletedSet = new Set(pendingDoc.deletes);
         const filtered = parsed.filter((d) => !deletedSet.has(d.id));
-        const hasBenyun = filtered.some((d) => d.id === 'doc-benyun');
-        const list =
-          hasBenyun || deletedSet.has('doc-benyun')
-            ? filtered
-            : [INITIAL_DOCUMENTS[0], ...filtered];
-        return list.map((d) => {
+        return filtered.map((d) => {
           const content = cleanDocumentContent(d.content);
           const dirty = pendingDoc.dirtyStampsByDocId[d.id];
           const stamps = dirty ? dirty.stamps : d.stamps || [];
@@ -393,7 +385,7 @@ export default function App() {
         });
       }
     } catch {}
-    return INITIAL_DOCUMENTS;
+    return [];
   });
 
   // Audit Logs state
@@ -401,20 +393,20 @@ export default function App() {
     try {
       return safeJsonParseArray<AuditRecord>(
         localStorage.getItem('signcraft_audit_logs'),
-        INITIAL_AUDIT_LOGS,
+        [],
         normalizeAuditRecord
       );
     } catch {
-      return INITIAL_AUDIT_LOGS;
+      return [];
     }
   });
 
   const [activeTab, setActiveTab] = useState<'workspace' | 'documents' | 'seals' | 'users' | 'audit'>('workspace');
   const [currentDocId, setCurrentDocId] = useState<string>(() => {
     try {
-      return localStorage.getItem('signcraft_current_doc_id') || 'doc-benyun';
+      return localStorage.getItem('signcraft_current_doc_id') || '';
     } catch {
-      return 'doc-benyun';
+      return '';
     }
   });
   const [isMobilePreview, setIsMobilePreview] = useState<boolean>(false);
@@ -535,7 +527,7 @@ export default function App() {
       const nextActiveId = resolveActiveDocId(
         currentDocIdRef.current,
         mergedDocs,
-        'doc-benyun'
+        ''
       );
       if (nextActiveId && nextActiveId !== currentDocIdRef.current) {
         setCurrentDocId(nextActiveId);

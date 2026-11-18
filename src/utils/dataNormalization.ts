@@ -100,6 +100,7 @@ export function normalizePlacedStamp(raw: unknown, idx = 0): PlacedStamp | null 
     ? (st.sealType as PlacedStamp['sealType'])
     : 'company';
 
+  const isPagingSlice = Boolean(st.pagingGroupId || typeof st.pagingSliceStartRatio === 'number');
   return {
     ...st,
     id,
@@ -109,7 +110,7 @@ export function normalizePlacedStamp(raw: unknown, idx = 0): PlacedStamp | null 
     imageUrl: asString(st.imageUrl, ''),
     x: asFiniteNumber(st.x, 120),
     y: asFiniteNumber(st.y, 120),
-    width: Math.max(20, asFiniteNumber(st.width, 155)),
+    width: Math.max(isPagingSlice ? 1 : 20, asFiniteNumber(st.width, 155)),
     height: Math.max(20, asFiniteNumber(st.height, 155)),
     rotation: asFiniteNumber(st.rotation, 0),
     opacity: Math.max(0.1, Math.min(1, asFiniteNumber(st.opacity, 0.95))),

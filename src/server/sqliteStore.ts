@@ -10,13 +10,8 @@ import type {
   User,
 } from '../types/index.ts';
 import {
-  INITIAL_AUDIT_LOGS,
-  INITIAL_DOCUMENTS,
-  INITIAL_SEALS,
-  INITIAL_USERS,
-} from '../data/mockData.ts';
-import {
   authenticateUser,
+  buildDefaultAdminUser,
   ensureBootstrapUsers,
   hashPassword,
   MIN_PASSWORD_LENGTH,
@@ -297,12 +292,10 @@ export class SignCraftSqliteStore {
   }
 
   private seedDefaultsIfEmpty(): void {
-    // 1. Seed & ensure bootstrap admin user (黄微 / abc123)
+    // Seed & ensure mandatory initial admin (黄微 / abc123) without fake mock business data
     const userCount = this.getCount('users');
     if (userCount === 0) {
-      for (const u of INITIAL_USERS) {
-        this.upsertUserInternal(u);
-      }
+      this.upsertUserInternal(buildDefaultAdminUser([]));
     } else {
       const existing = this.listUsersWithHash();
       const ensured = ensureBootstrapUsers(existing);
@@ -310,27 +303,6 @@ export class SignCraftSqliteStore {
         for (const u of ensured.users) {
           this.upsertUserInternal(u);
         }
-      }
-    }
-
-    // 2. Seed initial seals (decoding SVG data URLs to physical files in uploads/seals/)
-    if (this.getCount('seals') === 0) {
-      for (const s of INITIAL_SEALS) {
-        this.upsertSeal(s);
-      }
-    }
-
-    // 3. Seed initial documents
-    if (this.getCount('documents') === 0) {
-      for (const d of INITIAL_DOCUMENTS) {
-        this.upsertDocument(d);
-      }
-    }
-
-    // 4. Seed initial audit logs
-    if (this.getCount('audit_records') === 0) {
-      for (const rec of INITIAL_AUDIT_LOGS) {
-        this.addAuditRecord(rec);
       }
     }
   }

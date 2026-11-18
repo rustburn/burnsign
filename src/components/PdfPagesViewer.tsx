@@ -20,6 +20,7 @@ export function warmPdfWorker(): pdfjsLib.PDFWorker {
 interface PdfPagesViewerProps {
   docId?: string;
   pdfBytes: Uint8Array;
+  onPageBoxesInitialized?: (pageBoxes: RenderedPageBox[]) => void;
   onPagesRendered?: (pageBoxes: RenderedPageBox[], textAnchors: PdfTextAnchor[]) => void;
   onRenderError?: (err: Error) => void;
 }
@@ -86,6 +87,7 @@ function extractLineAnchors(
 export const PdfPagesViewer: React.FC<PdfPagesViewerProps> = ({
   docId,
   pdfBytes,
+  onPageBoxesInitialized,
   onPagesRendered,
   onRenderError,
 }) => {
@@ -95,6 +97,8 @@ export const PdfPagesViewer: React.FC<PdfPagesViewerProps> = ({
   const [isRendering, setIsRendering] = useState<boolean>(false);
   const [pagesReady, setPagesReady] = useState<boolean>(false);
 
+  const onPageBoxesInitializedRef = useRef(onPageBoxesInitialized);
+  onPageBoxesInitializedRef.current = onPageBoxesInitialized;
   const onPagesRenderedRef = useRef(onPagesRendered);
   onPagesRenderedRef.current = onPagesRendered;
   const onRenderErrorRef = useRef(onRenderError);
@@ -151,9 +155,24 @@ export const PdfPagesViewer: React.FC<PdfPagesViewerProps> = ({
 
         setPagesMeta(initialMeta);
 
-        // Wait one animation frame so Page 1 <canvas> mounts into wrapperRef
+        // Wait one animation frame so all Page 1..N sheets mount into wrapperRef
         await waitNextFrame();
         if (cancelled) return;
+
+        // Publish preliminary bounding boxes for all pages immediately so 骑缝章 covers 1..N pages without waiting for 2x HiDPI renders
+        const preliminaryBoxes: RenderedPageBox[] = initialMeta.map((meta, idx) => {
+          const sheetEl = canvasRefs.current.get(meta.pageNumber)?.parentElement;
+          return {
+            pageIndex: idx,
+            left: sheetEl ? sheetEl.offsetLeft : 0,
+            top: sheetEl ? sheetEl.offsetTop : idx * (meta.cssHeight + 24),
+            width: sheetEl ? sheetEl.offsetWidth || meta.cssWidth : meta.cssWidth,
+            height: sheetEl ? sheetEl.offsetHeight || meta.cssHeight : meta.cssHeight,
+            pdfWidthPt: meta.pdfWidthPt,
+            pdfHeightPt: meta.pdfHeightPt,
+          };
+        });
+        onPageBoxesInitializedRef.current?.(preliminaryBoxes);
 
         const collectedAnchors: PdfTextAnchor[] = [];
         const boxes: RenderedPageBox[] = [];

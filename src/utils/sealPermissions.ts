@@ -1,4 +1,4 @@
-import { User, Seal } from '../types/index.ts';
+import type { User, Seal } from '../types/index.ts';
 
 /**
  * Checks if a user has permission to use a specific seal.

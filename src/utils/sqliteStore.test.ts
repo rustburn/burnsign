@@ -14,7 +14,7 @@ function makeTempDataDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'signcraft-sqlite-test-'));
 }
 
-test('SQLite store seeds initial admin 黄微/abc123 and writes default seals to uploads/seals folder', () => {
+test('SQLite store seeds initial admin 黄微/abc123 cleanly without mock business data', () => {
   const dataDir = makeTempDataDir();
   const store = new SignCraftSqliteStore({ dataDir });
   try {
@@ -28,15 +28,10 @@ test('SQLite store seeds initial admin 黄微/abc123 and writes default seals to
     const authBad = store.authenticate('黄微', 'wrongpass');
     assert.equal(authBad.ok, false);
 
-    const seals = store.listSeals();
-    assert.ok(seals.length >= 5);
-    for (const s of seals) {
-      assert.ok(s.imageUrl.startsWith('/api/files/seals/'), `Expected file URL, got ${s.imageUrl}`);
-      assert.equal(s.imageUrl.startsWith('data:'), false);
-      assert.ok(s.imageFileName);
-      const diskPath = path.join(store.paths.sealsDir, s.imageFileName!);
-      assert.equal(fs.existsSync(diskPath), true, `Expected seal file at ${diskPath}`);
-    }
+    assert.equal(store.listUsers().length, 1);
+    assert.equal(store.listSeals().length, 0);
+    assert.equal(store.listDocuments().length, 0);
+    assert.equal(store.listAuditRecords().length, 0);
   } finally {
     store.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canUserUseSeal, getUserAvailableSeals, validateStampPlacement } from './sealPermissions.ts';
-import { User, Seal } from '../types/index.ts';
+import type { User, Seal } from '../types/index.ts';
 
 const mockAdmin: User = {
   id: 'u-admin',

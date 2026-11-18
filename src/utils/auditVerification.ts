@@ -1,4 +1,4 @@
-import { PlacedStamp } from '../types/index.ts';
+import type { PlacedStamp } from '../types/index.ts';
 
 /**
  * Deterministic pseudo-hashing for tamper-proof digital fingerprinting

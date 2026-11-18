@@ -1,0 +1,29 @@
+services:
+  signcraft:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_LIBREOFFICE: ${INSTALL_LIBREOFFICE:-true}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+    image: signcraft:latest
+    container_name: signcraft
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SIGNCRAFT_DATA_DIR: /app/data
+      # 可选：外接 Windows Word COM / WPS HTTP 转换网关（如需要）
+      # NATIVE_WORD_CONVERTER_URL: ""
+      # NATIVE_WORD_CONVERTER_TOKEN: ""
+    volumes:
+      # SQLite 数据库与上传的合同文档/印章图片目录持久化到宿主机 ./data
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

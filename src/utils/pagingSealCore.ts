@@ -14,6 +14,8 @@ export interface AutoPagingSealParams {
   edge?: PagingSealEdge;
   yRatio?: number; // 0.08 to 0.88 along usable page height (default 0.48)
   opacity?: number;
+  widthOverride?: number;
+  heightOverride?: number;
   groupId?: string;
   placedByUserId: string;
   placedByUserName: string;
@@ -65,8 +67,81 @@ export function buildVirtualPageFrames(
 }
 
 /**
+ * Normalizes DOM page frames so multi-page Word/HTML sections that lack explicit Word section breaks
+ * are still partitioned cleanly across all expected document pages.
+ */
+export function normalizeMultiPageFrames(
+  rawFrames: PageFrame[],
+  expectedPageCount?: number
+): PageFrame[] {
+  const valid = [...(rawFrames || [])]
+    .filter((f) => f.width > 0 && f.height > 0)
+    .sort((a, b) => a.pageIndex - b.pageIndex);
+
+  if (valid.length === 0) {
+    if (expectedPageCount && expectedPageCount > 1) {
+      return buildVirtualPageFrames(794, expectedPageCount * 1123, 1123, 24);
+    }
+    return [];
+  }
+
+  const expanded: PageFrame[] = [];
+  for (const frame of valid) {
+    const standardPageH = Math.max(400, Math.round(frame.width * 1.414) || 1123);
+    if (valid.length === 1 && expectedPageCount && expectedPageCount > 1) {
+      if (frame.height >= expectedPageCount * 350) {
+        const perSliceH = frame.height / expectedPageCount;
+        for (let i = 0; i < expectedPageCount; i++) {
+          const top = Math.round(frame.top + i * perSliceH);
+          const nextTop =
+            i === expectedPageCount - 1
+              ? Math.round(frame.top + frame.height)
+              : Math.round(frame.top + (i + 1) * perSliceH);
+          expanded.push({
+            pageIndex: expanded.length,
+            left: frame.left,
+            top,
+            width: frame.width,
+            height: Math.max(300, nextTop - top),
+          });
+        }
+        continue;
+      }
+      if (frame.height <= standardPageH * 1.35) {
+        return buildVirtualPageFrames(frame.width, expectedPageCount * standardPageH, standardPageH, 24);
+      }
+    }
+
+    if (frame.height > standardPageH * 1.35) {
+      const subCount = Math.max(1, Math.ceil((frame.height - 24) / standardPageH));
+      for (let i = 0; i < subCount; i++) {
+        const offsetTop = i * standardPageH;
+        const remaining = frame.height - offsetTop;
+        expanded.push({
+          pageIndex: expanded.length,
+          left: frame.left,
+          top: Math.round(frame.top + offsetTop),
+          width: frame.width,
+          height:
+            i === subCount - 1
+              ? Math.max(300, Math.min(standardPageH, Math.round(remaining)))
+              : standardPageH,
+        });
+      }
+    } else {
+      expanded.push({
+        ...frame,
+        pageIndex: expanded.length,
+      });
+    }
+  }
+
+  return expanded.map((f, idx) => ({ ...f, pageIndex: idx }));
+}
+
+/**
  * Splits a seal horizontally into N contiguous slices (one per page) flush against the right or left margin,
- * so placing all pages edge-to-edge reconstructs one complete authentic seal (全自动骑缝章).
+ * so placing all pages edge-to-edge reconstructs one complete authentic seal (全自动骑缝章) at exact seal size.
  */
 export function generatePagingSealSlices(params: AutoPagingSealParams): AutoPagingSealResult {
   const pages = [...(params.pages || [])]
@@ -90,26 +165,34 @@ export function generatePagingSealSlices(params: AutoPagingSealParams): AutoPagi
   const groupId = params.groupId || `paging-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const placedAt = params.placedAt || new Date().toLocaleString();
 
-  // Keep full seal size balanced so even 10-page docs have legible slices
-  const minFullWidthForPages = Math.min(220, Math.max(params.seal.defaultWidth || 155, totalPages * 12));
-  const baseWidth = Math.max(60, params.seal.defaultWidth || 155);
-  const aspect = baseWidth > 0 ? (params.seal.defaultHeight || baseWidth) / baseWidth : 1;
-  const fullWidth = Math.max(baseWidth, minFullWidthForPages);
-  const fullHeight = Math.max(48, Math.round(fullWidth * aspect));
+  // Strictly match the seal's real dimensions (or selected stamp's resized dimensions) without page-count inflation
+  const rawBaseW =
+    typeof params.widthOverride === 'number' && Number.isFinite(params.widthOverride)
+      ? params.widthOverride
+      : params.seal.defaultWidth || 155;
+  const fullWidth = Math.max(40, Math.min(320, Math.round(rawBaseW)));
+  const sealAspect =
+    params.seal.defaultWidth > 0 && params.seal.defaultHeight > 0
+      ? params.seal.defaultHeight / params.seal.defaultWidth
+      : 1;
+  const rawBaseH =
+    typeof params.heightOverride === 'number' && Number.isFinite(params.heightOverride)
+      ? params.heightOverride
+      : fullWidth * sealAspect;
+  const fullHeight = Math.max(40, Math.min(320, Math.round(rawBaseH)));
 
   const slices: PlacedStamp[] = pages.map((page, i) => {
     const startRatio = Number((i / totalPages).toFixed(6));
     const endRatio = Number(((i + 1) / totalPages).toFixed(6));
 
-    // Integer boundaries so adjacent slice widths sum exactly to fullWidth (min 4px visibility floor)
-    const startPx = Math.round(startRatio * fullWidth);
-    const endPx = Math.round(endRatio * fullWidth);
-    const sliceWidth = Math.max(4, endPx - startPx);
+    // Use sub-pixel precision so adjacent slice widths sum seamlessly to fullWidth even for 13+ pages at 72px
+    const exactWidth = (endRatio - startRatio) * fullWidth;
+    const sliceWidth = Math.max(1, Number(exactWidth.toFixed(2)));
 
     const x =
       edge === 'right'
-        ? Math.round(page.left + page.width - sliceWidth)
-        : Math.round(page.left);
+        ? Number((page.left + page.width - sliceWidth).toFixed(2))
+        : Number(page.left.toFixed(2));
 
     const usableY = Math.max(0, page.height - fullHeight);
     const y = Math.round(page.top + yRatio * usableY);
@@ -144,6 +227,8 @@ export function generatePagingSealSlices(params: AutoPagingSealParams): AutoPagi
       pagingSliceStartRatio: startRatio,
       pagingSliceEndRatio: endRatio,
       pagingYRatio: Number(yRatio.toFixed(4)),
+      pagingFullWidth: fullWidth,
+      pagingFullHeight: fullHeight,
     };
   });
 
@@ -171,8 +256,16 @@ export function getPagingSliceMetrics(
   const start = slice.pagingSliceStartRatio ?? 0;
   const end = slice.pagingSliceEndRatio ?? 1;
   const span = Math.max(0.01, end - start);
-  const fullWidth = Math.max(40, Math.round(slice.width / span));
-  const fullHeight = Math.max(40, Math.round(slice.height));
+  const rawFullW =
+    typeof slice.pagingFullWidth === 'number' && Number.isFinite(slice.pagingFullWidth) && slice.pagingFullWidth > 0
+      ? slice.pagingFullWidth
+      : slice.width / span;
+  const rawFullH =
+    typeof slice.pagingFullHeight === 'number' && Number.isFinite(slice.pagingFullHeight) && slice.pagingFullHeight > 0
+      ? slice.pagingFullHeight
+      : slice.height;
+  const fullWidth = Math.max(40, Math.min(320, Math.round(rawFullW)));
+  const fullHeight = Math.max(40, Math.min(320, Math.round(rawFullH)));
   const edge: PagingSealEdge = slice.pagingEdge === 'left' ? 'left' : 'right';
   const pageIdx = slice.pagingSliceIndex ?? Math.max(0, (slice.pageNumber || 1) - 1);
   const page = pages.find((p) => p.pageIndex === pageIdx) || pages[pageIdx] || pages[0];
@@ -217,8 +310,8 @@ export function realignPagingSealGroup(
   const currentMetrics = getPagingSliceMetrics(sampleSlice, sortedPages);
   const nextEdge: PagingSealEdge = updates.edge ?? currentMetrics.edge;
   const nextYRatio = clampYRatio(updates.yRatio ?? currentMetrics.yRatio);
-  const nextFullWidth = Math.max(60, Math.round(updates.fullWidth ?? currentMetrics.fullWidth));
-  const nextFullHeight = Math.max(40, Math.round(updates.fullHeight ?? currentMetrics.fullHeight));
+  const nextFullWidth = Math.max(40, Math.min(320, Math.round(updates.fullWidth ?? currentMetrics.fullWidth)));
+  const nextFullHeight = Math.max(40, Math.min(320, Math.round(updates.fullHeight ?? currentMetrics.fullHeight)));
 
   return stamps.map((s) => {
     if (s.pagingGroupId !== groupId) return s;
@@ -228,15 +321,14 @@ export function realignPagingSealGroup(
     const startRatio = s.pagingSliceStartRatio ?? Number((sliceIndex / total).toFixed(6));
     const endRatio = s.pagingSliceEndRatio ?? Number(((sliceIndex + 1) / total).toFixed(6));
 
-    const startPx = Math.round(startRatio * nextFullWidth);
-    const endPx = Math.round(endRatio * nextFullWidth);
-    const sliceWidth = Math.max(4, endPx - startPx);
+    const exactWidth = (endRatio - startRatio) * nextFullWidth;
+    const sliceWidth = Math.max(1, Number(exactWidth.toFixed(2)));
 
     const page = sortedPages[sliceIndex] || sortedPages[sortedPages.length - 1];
     const x =
       nextEdge === 'right'
-        ? Math.round(page.left + page.width - sliceWidth)
-        : Math.round(page.left);
+        ? Number((page.left + page.width - sliceWidth).toFixed(2))
+        : Number(page.left.toFixed(2));
     const usableY = Math.max(0, page.height - nextFullHeight);
     const y = Math.round(page.top + nextYRatio * usableY);
 
@@ -248,6 +340,8 @@ export function realignPagingSealGroup(
       height: nextFullHeight,
       pagingEdge: nextEdge,
       pagingYRatio: Number(nextYRatio.toFixed(4)),
+      pagingFullWidth: nextFullWidth,
+      pagingFullHeight: nextFullHeight,
       opacity: typeof updates.opacity === 'number' ? updates.opacity : s.opacity,
     };
   });

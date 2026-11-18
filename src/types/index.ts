@@ -67,6 +67,8 @@ export interface PlacedStamp {
   pagingSliceStartRatio?: number;
   pagingSliceEndRatio?: number;
   pagingYRatio?: number;
+  pagingFullWidth?: number;
+  pagingFullHeight?: number;
 }
 
 export type DocumentStatus = 'draft' | 'pending' | 'signed' | 'archived';

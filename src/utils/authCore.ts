@@ -1,4 +1,4 @@
-import { User } from '../types/index.ts';
+import type { User } from '../types/index.ts';
 
 export const AUTH_SESSION_STORAGE_KEY = 'signcraft_auth_session_v1';
 export const INITIAL_ADMIN_USERNAME = '黄微';

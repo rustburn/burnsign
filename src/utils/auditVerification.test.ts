@@ -6,7 +6,7 @@ import {
   computeDocumentFingerprint,
   verifyDocumentFingerprint,
 } from './auditVerification.ts';
-import { PlacedStamp } from '../types/index.ts';
+import type { PlacedStamp } from '../types/index.ts';
 
 test('simpleHash produces deterministic 32-character hex output', () => {
   const hash1 = simpleHash('contract-1001');

@@ -4,6 +4,8 @@ import type { Seal } from '../types/index.ts';
 import {
   buildVirtualPageFrames,
   generatePagingSealSlices,
+  getPagingSliceMetrics,
+  normalizeMultiPageFrames,
   realignPagingSealGroup,
   removePagingSealGroup,
   type PageFrame,
@@ -184,4 +186,105 @@ test('buildVirtualPageFrames splits continuous HTML height into multiple virtual
   assert.equal(frames[0].top, 0);
   assert.equal(frames[1].top, 1123);
   assert.equal(frames[2].top, 2246);
+});
+
+test('72px small seal across 13 pages honors exact 72px size and covers all 13 PDF pages completely', () => {
+  const smallSeal: Seal = {
+    ...MOCK_SEAL,
+    id: 'seal-72px',
+    defaultWidth: 72,
+    defaultHeight: 72,
+  };
+  const thirteenPages: PageFrame[] = Array.from({ length: 13 }, (_, idx) => ({
+    pageIndex: idx,
+    left: 0,
+    top: idx * (1123 + 24),
+    width: 794,
+    height: 1123,
+  }));
+  const pdfBoxes: RenderedPageBox[] = thirteenPages.map((p) => ({
+    ...p,
+    pdfWidthPt: 595.28,
+    pdfHeightPt: 841.89,
+  }));
+
+  const res = generatePagingSealSlices({
+    seal: smallSeal,
+    pages: thirteenPages,
+    edge: 'right',
+    yRatio: 0.5,
+    placedByUserId: 'user-admin',
+    placedByUserName: '黄微',
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.totalPages, 13);
+  assert.equal(res.slices.length, 13);
+
+  const totalSliceWidth = res.slices.reduce((acc, s) => acc + s.width, 0);
+  assert.ok(
+    Math.abs(totalSliceWidth - 72) < 0.25,
+    `Expected 13 slice widths to sum to ~72px, got ${totalSliceWidth}`
+  );
+
+  res.slices.forEach((slice, idx) => {
+    assert.equal(slice.pagingFullWidth, 72);
+    assert.equal(slice.pagingFullHeight, 72);
+    assert.equal(slice.height, 72);
+    assert.equal(slice.pageNumber, idx + 1);
+    assert.ok(Math.abs((slice.x + slice.width) - (thirteenPages[idx].left + thirteenPages[idx].width)) < 0.05);
+
+    const metrics = getPagingSliceMetrics(slice, thirteenPages);
+    assert.equal(metrics.fullWidth, 72);
+    assert.equal(metrics.fullHeight, 72);
+
+    const placements = mapStampToPdfPages(
+      {
+        x: slice.x,
+        y: slice.y,
+        width: slice.width,
+        height: slice.height,
+        rotation: slice.rotation,
+        opacity: slice.opacity,
+      },
+      pdfBoxes
+    );
+    assert.equal(placements.length, 1, `Slice ${idx + 1} must land on page ${idx + 1}`);
+    assert.equal(placements[0].pageIndex, idx);
+    assert.ok(Math.abs(placements[0].x + placements[0].width - 595.28) < 1.2);
+  });
+
+  // Also test widthOverride: 72 on a standard 155px seal and realigning to 72px
+  const overrideRes = generatePagingSealSlices({
+    seal: MOCK_SEAL,
+    pages: thirteenPages,
+    widthOverride: 72,
+    heightOverride: 72,
+    placedByUserId: 'user-admin',
+    placedByUserName: '黄微',
+  });
+  assert.equal(overrideRes.slices[0].pagingFullWidth, 72);
+  const realignedTo52 = realignPagingSealGroup(overrideRes.slices, overrideRes.groupId, thirteenPages, {
+    fullWidth: 52,
+    fullHeight: 52,
+  });
+  assert.equal(realignedTo52[0].pagingFullWidth, 52);
+  assert.equal(realignedTo52[0].height, 52);
+});
+
+test('normalizeMultiPageFrames expands a tall single section or expected 13-page document into 13 frames', () => {
+  const singleTallSection: PageFrame[] = [
+    { pageIndex: 0, left: 0, top: 0, width: 794, height: 1123 * 13 },
+  ];
+  const expanded = normalizeMultiPageFrames(singleTallSection, 13);
+  assert.equal(expanded.length, 13);
+  assert.equal(expanded[0].pageIndex, 0);
+  assert.equal(expanded[12].pageIndex, 12);
+
+  // Also verify compact single-frame DOM fallback uses expectedPageCount=13 cleanly
+  const compactSingleSection: PageFrame[] = [
+    { pageIndex: 0, left: 0, top: 0, width: 794, height: 1123 },
+  ];
+  const expectedFrames = normalizeMultiPageFrames(compactSingleSection, 13);
+  assert.equal(expectedFrames.length, 13);
 });
