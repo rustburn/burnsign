@@ -26,12 +26,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 安装依赖并构建前端生产产物 (dist/)
 COPY package.json bun.lock* package-lock.json* ./
 RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
-    && npm install --no-audit --no-fund
+    && npm config set legacy-peer-deps true \
+    && npm install --legacy-peer-deps --no-audit --no-fund
 
 COPY . .
 
 RUN npm run build \
-    && npm prune --omit=dev \
+    && npm prune --omit=dev --legacy-peer-deps \
     && npm cache clean --force \
     && mkdir -p /app/data/uploads/documents /app/data/uploads/seals
 
