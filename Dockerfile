@@ -25,9 +25,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # 安装依赖并构建前端生产产物 (dist/)
 COPY package.json bun.lock* package-lock.json* ./
-RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
-    && npm config set legacy-peer-deps true \
-    && npm install --legacy-peer-deps --no-audit --no-fund
+RUN npm config set legacy-peer-deps true \
+    && if [ -n "$NPM_REGISTRY" ]; then \
+         npm install --registry="$NPM_REGISTRY" --legacy-peer-deps --no-audit --no-fund \
+         || (echo "Mirror install failed, falling back to https://registry.npmjs.org ..." \
+             && npm install --registry="https://registry.npmjs.org" --legacy-peer-deps --no-audit --no-fund); \
+       else \
+         npm install --legacy-peer-deps --no-audit --no-fund; \
+       fi
 
 COPY . .
 
