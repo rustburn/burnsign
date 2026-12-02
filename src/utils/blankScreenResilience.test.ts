@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isChunkOrDynamicImportError, loadWithRetry } from './lazyWithRetry.ts';
+import {
+  CHUNK_RELOAD_STORAGE_KEY,
+  clearChunkReloadFlag,
+  getTodayDateKey,
+  isChunkOrDynamicImportError,
+  loadWithRetry,
+} from './lazyWithRetry.ts';
 import {
   normalizeAuditRecord,
   normalizeDocumentRecord,
@@ -36,7 +42,13 @@ test('loadWithRetry retries transient dynamic import failures and resolves on su
   assert.deepEqual(delays, [50, 100]);
 });
 
-test('loadWithRetry detects chunk errors and prevents infinite reload loops via cooldown', async () => {
+test('loadWithRetry detects chunk/MIME errors and reloads at most once per day unless flag is cleared', async () => {
+  assert.equal(
+    isChunkOrDynamicImportError(
+      new TypeError("'text/html' is not a valid JavaScript MIME type")
+    ),
+    true
+  );
   assert.equal(
     isChunkOrDynamicImportError(new TypeError('Failed to fetch dynamically imported module: https://x/a.js')),
     true
@@ -45,17 +57,26 @@ test('loadWithRetry detects chunk errors and prevents infinite reload loops via 
   assert.equal(isChunkOrDynamicImportError(new Error('Some unrelated syntax bug')), false);
 
   const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+  };
   let reloadCount = 0;
-  let nowTs = 100_000;
+  const dayOneTs = new Date(2026, 4, 15, 10, 0, 0).getTime();
+  const dayTwoTs = new Date(2026, 4, 16, 9, 0, 0).getTime();
 
-  // Cooldown active (< 15s since last reload): should throw immediately without reloading again
-  store.set('signcraft_chunk_reload_at_v1', String(nowTs - 3000));
+  // First failure today: triggers one reload and records today's date in sessionStorage
   await assert.rejects(
     loadWithRetry(
       async () => {
-        throw new TypeError('Failed to fetch dynamically imported module');
+        throw new TypeError("'text/html' is not a valid JavaScript MIME type");
       },
-      'SealManagementView',
+      'DocumentListView',
       {
         maxRetries: 1,
         retryDelayMs: 10,
@@ -64,21 +85,63 @@ test('loadWithRetry detects chunk errors and prevents infinite reload loops via 
         onAttemptReload: () => {
           reloadCount += 1;
         },
-        now: () => nowTs,
-        storage: {
-          getItem: (k) => store.get(k) ?? null,
-          setItem: (k, v) => {
-            store.set(k, v);
-          },
+        now: () => dayOneTs,
+        storage: mockStorage,
+      }
+    ),
+    /is not a valid JavaScript MIME type/
+  );
+  assert.equal(reloadCount, 1);
+  assert.equal(store.get(CHUNK_RELOAD_STORAGE_KEY), getTodayDateKey(dayOneTs));
+
+  // Second failure on the same day: must NOT reload again (falls through to ErrorBoundary)
+  await assert.rejects(
+    loadWithRetry(
+      async () => {
+        throw new TypeError('Failed to fetch dynamically imported module');
+      },
+      'DocumentListView',
+      {
+        maxRetries: 1,
+        retryDelayMs: 10,
+        sleep: async () => {},
+        allowPageReloadOnChunkError: true,
+        onAttemptReload: () => {
+          reloadCount += 1;
         },
+        now: () => dayOneTs + 60_000,
+        storage: mockStorage,
       }
     ),
     /Failed to fetch dynamically imported module/
   );
-  assert.equal(reloadCount, 0);
+  assert.equal(reloadCount, 1);
 
-  // Cooldown expired (> 15s): attempts single reload and stamps timestamp
-  nowTs += 30_000;
+  // Clearing the reload flag (as 「重新加载此模块」 does) allows reload again
+  clearChunkReloadFlag(mockStorage);
+  assert.equal(store.get(CHUNK_RELOAD_STORAGE_KEY), undefined);
+
+  await assert.rejects(
+    loadWithRetry(
+      async () => {
+        throw new Error('ChunkLoadError: Loading chunk 9 failed');
+      },
+      'DocumentListView',
+      {
+        maxRetries: 0,
+        sleep: async () => {},
+        allowPageReloadOnChunkError: true,
+        onAttemptReload: () => {
+          reloadCount += 1;
+        },
+        now: () => dayOneTs + 120_000,
+        storage: mockStorage,
+      }
+    )
+  );
+  assert.equal(reloadCount, 2);
+
+  // Next calendar day: allowed to auto-reload once again
   await assert.rejects(
     loadWithRetry(
       async () => {
@@ -86,25 +149,19 @@ test('loadWithRetry detects chunk errors and prevents infinite reload loops via 
       },
       'SealManagementView',
       {
-        maxRetries: 1,
-        retryDelayMs: 10,
+        maxRetries: 0,
         sleep: async () => {},
         allowPageReloadOnChunkError: true,
         onAttemptReload: () => {
           reloadCount += 1;
         },
-        now: () => nowTs,
-        storage: {
-          getItem: (k) => store.get(k) ?? null,
-          setItem: (k, v) => {
-            store.set(k, v);
-          },
-        },
+        now: () => dayTwoTs,
+        storage: mockStorage,
       }
     )
   );
-  assert.equal(reloadCount, 1);
-  assert.equal(store.get('signcraft_chunk_reload_at_v1'), String(nowTs));
+  assert.equal(reloadCount, 3);
+  assert.equal(store.get(CHUNK_RELOAD_STORAGE_KEY), getTodayDateKey(dayTwoTs));
 });
 
 test('entity normalizers protect against missing arrays/fields from partial Firestore records', () => {

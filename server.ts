@@ -992,11 +992,50 @@ async function startServer() {
     }
   });
 
+  // Unmatched /api/* routes must always return 404 JSON, never index.html
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'API route not found' });
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    const assetsDir = path.join(distDir, 'assets');
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    const NO_CACHE_CONTROL = 'no-cache, no-store, must-revalidate';
+    const IMMUTABLE_ASSET_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+    const HASHED_ASSET_FILENAME_RE = /[.-][a-zA-Z0-9_-]{6,}\.(?:[a-zA-Z0-9]+\.)*[a-zA-Z0-9]+$/;
+    const FILE_EXTENSION_PATH_RE = /\/[^/]+\.[a-zA-Z0-9]+$/;
+
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res: Response, filePath: string) => {
+          const resolvedPath = path.resolve(filePath);
+          if (resolvedPath === indexHtmlPath || path.basename(resolvedPath) === 'index.html') {
+            res.setHeader('Cache-Control', NO_CACHE_CONTROL);
+          } else if (
+            resolvedPath.startsWith(assetsDir + path.sep) &&
+            HASHED_ASSET_FILENAME_RE.test(path.basename(resolvedPath))
+          ) {
+            res.setHeader('Cache-Control', IMMUTABLE_ASSET_CACHE_CONTROL);
+          }
+        },
+      })
+    );
+
+    // Missing /assets/* or paths with file extensions must return 404, never index.html
+    app.use((req: Request, res: Response, next) => {
+      if (req.path === '/assets' || req.path.startsWith('/assets/')) {
+        return res.status(404).type('text/plain; charset=utf-8').send('Not Found');
+      }
+      if (FILE_EXTENSION_PATH_RE.test(req.path)) {
+        return res.status(404).type('text/plain; charset=utf-8').send('Not Found');
+      }
+      return next();
+    });
+
     app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.setHeader('Cache-Control', NO_CACHE_CONTROL);
+      res.sendFile(indexHtmlPath, { cacheControl: false });
     });
   } else {
     const { createServer: createViteServer } = await import('vite');

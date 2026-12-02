@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCw } from './Icons.tsx';
+import { clearChunkReloadFlag } from '../utils/lazyWithRetry.ts';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -59,8 +60,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   private handleRetry = (): void => {
-    this.setState({ hasError: false, errorMessage: '' });
-    this.props.onRetry?.();
+    clearChunkReloadFlag();
+    if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
   };
 
   public render(): React.ReactNode {

@@ -1,7 +1,6 @@
 import React from 'react';
 
-const CHUNK_RELOAD_STORAGE_KEY = 'signcraft_chunk_reload_at_v1';
-const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
+export const CHUNK_RELOAD_STORAGE_KEY = 'signcraft_chunk_reload_date_v1';
 
 export interface RetryImportOptions {
   maxRetries?: number;
@@ -13,6 +12,14 @@ export interface RetryImportOptions {
   storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
 }
 
+export function getTodayDateKey(timestampMs: number = Date.now()): string {
+  const date = new Date(timestampMs);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function isChunkOrDynamicImportError(error: unknown): boolean {
   const message =
     error instanceof Error
@@ -22,9 +29,12 @@ export function isChunkOrDynamicImportError(error: unknown): boolean {
         : String(error || '');
   const lower = message.toLowerCase();
   return (
+    lower.includes('is not a valid javascript mime type') ||
     lower.includes('failed to fetch dynamically imported module') ||
     lower.includes('importing a module script failed') ||
     lower.includes('error loading dynamically imported module') ||
+    lower.includes('failed to load module script') ||
+    lower.includes('strict mime type checking') ||
     lower.includes('chunkloaderror') ||
     lower.includes('loading chunk') ||
     lower.includes('unable to preload css')
@@ -37,7 +47,7 @@ function defaultSleep(ms: number): Promise<void> {
   });
 }
 
-function getDefaultSessionStorage(): Pick<Storage, 'getItem' | 'setItem'> | null {
+function getDefaultSessionStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       return window.sessionStorage;
@@ -46,6 +56,17 @@ function getDefaultSessionStorage(): Pick<Storage, 'getItem' | 'setItem'> | null
     // Ignore storage access errors in restricted iframes
   }
   return null;
+}
+
+export function clearChunkReloadFlag(
+  storage: Pick<Storage, 'removeItem'> | null = getDefaultSessionStorage()
+): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(CHUNK_RELOAD_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
 }
 
 export async function loadWithRetry<T>(
@@ -75,14 +96,13 @@ export async function loadWithRetry<T>(
     }
   }
 
-  // Only attempt a single bounded page reload if a deploy/restart invalidated hashed chunk URLs
+  // Only attempt one automatic full-page reload per calendar day to avoid infinite loops
   if (allowPageReloadOnChunkError && isChunkOrDynamicImportError(lastError) && storage) {
     try {
-      const prevReloadRaw = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
-      const prevReloadAt = prevReloadRaw ? Number(prevReloadRaw) : 0;
-      const currentMs = now();
-      if (!Number.isFinite(prevReloadAt) || currentMs - prevReloadAt > CHUNK_RELOAD_COOLDOWN_MS) {
-        storage.setItem(CHUNK_RELOAD_STORAGE_KEY, String(currentMs));
+      const todayKey = getTodayDateKey(now());
+      const prevReloadDate = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
+      if (prevReloadDate !== todayKey) {
+        storage.setItem(CHUNK_RELOAD_STORAGE_KEY, todayKey);
         if (onAttemptReload) {
           onAttemptReload();
         } else if (typeof window !== 'undefined') {
