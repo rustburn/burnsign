@@ -9,6 +9,10 @@ import type { User, Seal } from '../types/index.ts';
 export function canUserUseSeal(user: User, seal: Seal): boolean {
   if (!user || !seal) return false;
   if (seal.status === 'suspended') return false;
+  if (user.companyId && seal.companyId && user.companyId !== seal.companyId) {
+    return false;
+  }
+  if (user.role === 'auditor') return false;
   if (user.role === 'admin') return true;
 
   const inSealList = Array.isArray(seal.authorizedUserIds) && seal.authorizedUserIds.includes(user.id);

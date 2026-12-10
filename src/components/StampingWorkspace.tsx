@@ -104,6 +104,12 @@ const memoryPdfBytesCache = new Map<
 const memorySampleDocxCache = new Map<string, ArrayBuffer>();
 const memoryProcessedDocxCache = new Map<string, ArrayBuffer>();
 
+export function clearStampingWorkspaceMemoryCaches(): void {
+  memoryPdfBytesCache.clear();
+  memorySampleDocxCache.clear();
+  memoryProcessedDocxCache.clear();
+}
+
 function isHostPdfEngineUnavailableSync(): boolean {
   const winFlag = (
     window as unknown as { __SIGNCRAFT_NO_PDF_ENGINE__?: boolean }
@@ -505,7 +511,9 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
 
             if (!hadMatchingPreload) {
               try {
-                const resp = await fetch(`/api/sample-pdf/${sampleId}`);
+                const resp = await fetch(`/api/sample-pdf/${sampleId}`, {
+                  credentials: 'same-origin',
+                });
                 if (resp.status === 204 || resp.headers.get('X-Pdf-Engine-Available') === 'false') {
                   winTyped.__SIGNCRAFT_NO_PDF_ENGINE__ = true;
                 } else if (resp.ok) {
@@ -557,7 +565,9 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
             }
 
             try {
-              const resp = await fetch(`/api/sample-docx/${sampleId}`);
+              const resp = await fetch(`/api/sample-docx/${sampleId}`, {
+                credentials: 'same-origin',
+              });
               if (resp.ok) {
                 const ab = await resp.arrayBuffer();
                 if (ab.byteLength > 0) {
@@ -693,6 +703,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
 
           const resp = await fetch('/api/office-to-pdf', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: {
               'Content-Type': 'application/octet-stream',
               'X-Office-Ext': officeExt,
@@ -1711,7 +1722,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
       return;
     }
     const paper = docPaperRef.current;
-    if (!paper) {
+    if (format === 'png' && !paper) {
       showToast('⚠️ 未能找到合同页面内容');
       return;
     }
@@ -1720,13 +1731,13 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
     // Deselect stamp so there is no red bounding box in the exported document
     setSelectedStampId(null);
     setIsExporting(true);
-    showToast(format === 'pdf' ? '⏳ 正在合成并生成带防伪印章的完整 PDF 合同原件...' : '⏳ 正在生成已盖章高清图...');
+    showToast(format === 'pdf' ? '⏳ 正在合成并生成带防伪印章的完整 PDF 合同原件...' : '⏳ 正在按页生成已盖章高清图...');
 
     try {
       // Small pause to allow React re-render without selection ring
       await new Promise((r) => setTimeout(r, 60));
       let effectiveBoxes = pdfPageBoxes;
-      if (format === 'pdf' && isPdfViewerActive && activePdfBytes && effectiveBoxes.length === 0) {
+      if (format === 'pdf' && paper && effectiveBoxes.length === 0) {
         const sheetEls = Array.from(paper.querySelectorAll('.pdf-page-sheet')) as HTMLElement[];
         effectiveBoxes = sheetEls.map((el, idx) => ({
           pageIndex: Number(el.getAttribute('data-page-index') ?? idx),
@@ -1739,7 +1750,7 @@ export const StampingWorkspace: React.FC<StampingWorkspaceProps> = ({
         }));
       }
       const vectorContext =
-        format === 'pdf' && isPdfViewerActive && activePdfBytes && effectiveBoxes.length > 0
+        format === 'pdf' && activePdfBytes && activePdfBytes.length > 0
           ? { pdfBytes: activePdfBytes, pageBoxes: effectiveBoxes }
           : null;
       const resolvedStampsForExport = stamps.map((s) => ({

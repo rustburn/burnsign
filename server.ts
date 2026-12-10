@@ -27,7 +27,104 @@ import {
   getContentTypeForFile,
   resolveSafeFileInFolder,
   SignCraftSqliteStore,
+  StoreAccessError,
 } from './src/server/sqliteStore.ts';
+import { canUserUseSeal } from './src/utils/sealPermissions.ts';
+import type { Company, PlacedStamp, User } from './src/types/index.ts';
+
+const SESSION_COOKIE_NAME = 'signcraft_session';
+const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+interface AuthenticatedRequest extends Request {
+  authUser?: User;
+  authCompany?: Company;
+  sessionToken?: string;
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return forwardedProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'Path=/',
+    'SameSite=Lax',
+    `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'Path=/',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function isValidSameOriginMutation(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') {
+    return true;
+  }
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!rawHost) return true;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    return originHost === rawHost;
+  } catch {
+    return false;
+  }
+}
+
+function handleStoreError(res: Response, err: unknown, fallbackCode: string): void {
+  if (err instanceof StoreAccessError) {
+    res.status(err.httpStatus).json({ error: err.code, message: err.message });
+    return;
+  }
+  res.status(400).json({ error: fallbackCode, message: (err as Error).message });
+}
 
 const EXCEL_LAYOUT_CACHE_VERSION = 'v2';
 
@@ -569,14 +666,17 @@ function rememberInMemoryCache(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const store = new SignCraftSqliteStore();
 
+  const dbJsonParser = express.json({ limit: '75mb' });
+
+  // Health endpoint (public, no tenant data or cross-company counts)
   app.get('/api/health', async (_req: Request, res: Response) => {
     const pipeline = await getCurrentEnginePipeline();
     res.json({
       ok: true,
       storageEngine: 'sqlite',
-      storage: store.getStatus(),
       libreOfficeAvailable: pipeline.availableEngines.length > 0,
       calcAvailable: Boolean(pipeline.nativeEngineAvailable || pipeline.hasCalc),
       nativeEngineAvailable: pipeline.nativeEngineAvailable,
@@ -591,28 +691,397 @@ async function startServer() {
     });
   });
 
-  // Static folder serving for uploaded seals and documents (strictly outside SQLite)
-  app.get('/api/files/seals/:filename', async (req: Request, res: Response) => {
-    const filePath = resolveSafeFileInFolder(store.paths.sealsDir, req.params.filename);
+  // Public auth endpoints: login & logout
+  app.post('/api/db/auth/login', dbJsonParser, (req: Request, res: Response) => {
+    if (!isValidSameOriginMutation(req)) {
+      res.status(403).json({ ok: false, error: 'INVALID_ORIGIN', message: '跨站请求被拒绝' });
+      return;
+    }
+    try {
+      const { account = '', password = '' } = (req.body || {}) as {
+        account?: string;
+        password?: string;
+      };
+      const result = store.authenticate(String(account), String(password));
+      if (!result.ok) {
+        res.status(401).json(result);
+        return;
+      }
+
+      const session = store.createSession(
+        result.user.id,
+        result.company.id,
+        SESSION_MAX_AGE_SECONDS * 1000
+      );
+      setSessionCookie(req, res, session.token);
+
+      try {
+        store.addAuditRecord(
+          {
+            docId: 'auth-session',
+            docTitle: '系统身份认证',
+            action: 'user_login',
+            operatorId: result.user.id,
+            operatorName: result.user.name,
+            details: `账号「${result.user.username || result.user.name}」通过密码验证登录系统`,
+            ipAddress: req.ip || '-',
+            deviceInfo: String(req.headers['user-agent'] || 'Web').slice(0, 120),
+            hash: `0x${createHash('sha256')
+              .update(`login:${result.user.id}:${Date.now()}`)
+              .digest('hex')
+              .slice(0, 16)}`,
+          },
+          result.company.id
+        );
+      } catch {
+        // Audit failure must not break login
+      }
+
+      res.json({ ok: true, user: result.user, company: result.company });
+    } catch (err) {
+      res.status(500).json({ ok: false, message: (err as Error).message });
+    }
+  });
+
+  app.post('/api/db/auth/logout', (req: Request, res: Response) => {
+    if (!isValidSameOriginMutation(req)) {
+      res.status(403).json({ ok: false, error: 'INVALID_ORIGIN', message: '跨站请求被拒绝' });
+      return;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE_NAME];
+    if (token) {
+      const ctx = store.getSessionContext(token);
+      if (ctx) {
+        try {
+          store.addAuditRecord(
+            {
+              docId: 'auth-session',
+              docTitle: '系统身份认证',
+              action: 'user_logout',
+              operatorId: ctx.user.id,
+              operatorName: ctx.user.name,
+              details: `账号「${ctx.user.username || ctx.user.name}」主动退出登录`,
+              ipAddress: req.ip || '-',
+              deviceInfo: String(req.headers['user-agent'] || 'Web').slice(0, 120),
+              hash: `0x${createHash('sha256')
+                .update(`logout:${ctx.user.id}:${Date.now()}`)
+                .digest('hex')
+                .slice(0, 16)}`,
+            },
+            ctx.company.id
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+      store.deleteSession(token);
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // Strict server-side session verification middleware for all protected /api/db/* and /api/files/* routes
+  const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!isValidSameOriginMutation(req)) {
+      res.status(403).json({ error: 'INVALID_ORIGIN', message: '跨站请求被拒绝' });
+      return;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE_NAME];
+    if (!token) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: '请先登录系统' });
+      return;
+    }
+    const ctx = store.getSessionContext(token);
+    if (!ctx) {
+      clearSessionCookie(req, res);
+      res.status(401).json({
+        error: 'UNAUTHORIZED',
+        message: '登录会话已失效或所属公司已被停用，请重新登录',
+      });
+      return;
+    }
+    req.authUser = ctx.user;
+    req.authCompany = ctx.company;
+    req.sessionToken = token;
+    next();
+  };
+
+  const requirePlatformAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser?.isPlatformAdmin) {
+      res.status(403).json({ error: 'FORBIDDEN', message: '仅平台管理员可执行该操作' });
+      return;
+    }
+    next();
+  };
+
+  const requireCompanyAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (req.authUser?.role !== 'admin') {
+      res.status(403).json({ error: 'FORBIDDEN', message: '仅管理员可执行该操作' });
+      return;
+    }
+    next();
+  };
+
+  const requireWriteRole = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (req.authUser?.role === 'auditor') {
+      res.status(403).json({ error: 'FORBIDDEN', message: '审计合规员为只读权限，不可执行修改操作' });
+      return;
+    }
+    next();
+  };
+
+  // Current authenticated session info
+  app.get('/api/db/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      ok: true,
+      user: req.authUser,
+      company: req.authCompany,
+    });
+  });
+
+  app.post(
+    '/api/db/auth/change-password',
+    requireAuth,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const {
+          currentPassword = '',
+          newPassword = '',
+          confirmPassword = '',
+        } = (req.body || {}) as {
+          currentPassword?: string;
+          newPassword?: string;
+          confirmPassword?: string;
+        };
+        const result = store.changeOwnPassword(
+          req.authUser!.id,
+          String(currentPassword),
+          String(newPassword),
+          String(confirmPassword)
+        );
+        if (!result.valid) {
+          res.status(400).json(result);
+          return;
+        }
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({ valid: false, error: (err as Error).message });
+      }
+    }
+  );
+
+  // -------------------- Platform Admin: Company Management --------------------
+  // Strictly exposes ONLY company metadata + admin login accounts (zero docs/seals/files/audit)
+
+  app.get(
+    '/api/db/companies',
+    requireAuth,
+    requirePlatformAdmin,
+    (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json({ companies: store.listCompaniesWithAdmins() });
+      } catch (err) {
+        res.status(500).json({ error: 'COMPANIES_LIST_FAILED', message: (err as Error).message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/db/companies',
+    requireAuth,
+    requirePlatformAdmin,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { name = '' } = (req.body || {}) as { name?: string };
+        const result = store.createCompany(String(name));
+        if (!result.ok) {
+          res.status(result.httpStatus).json({ ok: false, error: result.error, message: result.error });
+          return;
+        }
+        store.addAuditRecord(
+          {
+            docId: result.company.id,
+            docTitle: `公司管理：${result.company.name}`,
+            action: 'manage_company',
+            operatorId: req.authUser!.id,
+            operatorName: req.authUser!.name,
+            details: `新建租户公司「${result.company.name}」`,
+            ipAddress: req.ip || '-',
+            deviceInfo: String(req.headers['user-agent'] || 'Web').slice(0, 120),
+            hash: `0x${createHash('sha256')
+              .update(`company:create:${result.company.id}:${Date.now()}`)
+              .digest('hex')
+              .slice(0, 16)}`,
+          },
+          req.authCompany!.id
+        );
+        res.status(201).json({ ok: true, company: result.company });
+      } catch (err) {
+        handleStoreError(res, err, 'COMPANY_CREATE_FAILED');
+      }
+    }
+  );
+
+  app.patch(
+    '/api/db/companies/:id/status',
+    requireAuth,
+    requirePlatformAdmin,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { status } = (req.body || {}) as { status?: 'active' | 'disabled' };
+        if (status !== 'active' && status !== 'disabled') {
+          res.status(400).json({ ok: false, error: '无效的公司状态值', message: '无效的公司状态值' });
+          return;
+        }
+        const result = store.updateCompanyStatus(req.params.id, status);
+        if (!result.ok) {
+          res.status(result.httpStatus).json({ ok: false, error: result.error, message: result.error });
+          return;
+        }
+        store.addAuditRecord(
+          {
+            docId: result.company.id,
+            docTitle: `公司管理：${result.company.name}`,
+            action: 'manage_company',
+            operatorId: req.authUser!.id,
+            operatorName: req.authUser!.name,
+            details: `${status === 'disabled' ? '停用' : '启用'}公司「${result.company.name}」`,
+            ipAddress: req.ip || '-',
+            deviceInfo: String(req.headers['user-agent'] || 'Web').slice(0, 120),
+            hash: `0x${createHash('sha256')
+              .update(`company:status:${result.company.id}:${status}:${Date.now()}`)
+              .digest('hex')
+              .slice(0, 16)}`,
+          },
+          req.authCompany!.id
+        );
+        res.json({ ok: true, company: result.company });
+      } catch (err) {
+        handleStoreError(res, err, 'COMPANY_STATUS_UPDATE_FAILED');
+      }
+    }
+  );
+
+  app.post(
+    '/api/db/companies/:id/admin',
+    requireAuth,
+    requirePlatformAdmin,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const {
+          name = '',
+          username = '',
+          password = '',
+          phone = '',
+          email = '',
+          title = '',
+          department = '',
+        } = (req.body || {}) as {
+          name?: string;
+          username?: string;
+          password?: string;
+          phone?: string;
+          email?: string;
+          title?: string;
+          department?: string;
+        };
+        const result = store.createCompanyAdmin(req.params.id, {
+          name: String(name),
+          username: String(username),
+          password: String(password),
+          phone: String(phone),
+          email: String(email),
+          title: String(title),
+          department: String(department),
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({ ok: false, error: result.error, message: result.error });
+          return;
+        }
+        const company = store.getCompanyById(req.params.id);
+        store.addAuditRecord(
+          {
+            docId: req.params.id,
+            docTitle: `公司管理：${company?.name || req.params.id}`,
+            action: 'manage_company',
+            operatorId: req.authUser!.id,
+            operatorName: req.authUser!.name,
+            details: `为公司「${company?.name || req.params.id}」创建公司管理员账号「${result.user.username}」`,
+            ipAddress: req.ip || '-',
+            deviceInfo: String(req.headers['user-agent'] || 'Web').slice(0, 120),
+            hash: `0x${createHash('sha256')
+              .update(`company:admin:${req.params.id}:${result.user.id}:${Date.now()}`)
+              .digest('hex')
+              .slice(0, 16)}`,
+          },
+          req.authCompany!.id
+        );
+        res.status(201).json({ ok: true, user: result.user });
+      } catch (err) {
+        handleStoreError(res, err, 'COMPANY_ADMIN_CREATE_FAILED');
+      }
+    }
+  );
+
+  app.post(
+    '/api/db/companies/:id/admins/:userId/reset-password',
+    requireAuth,
+    requirePlatformAdmin,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { newPassword = '' } = (req.body || {}) as { newPassword?: string };
+        const result = store.resetCompanyAdminPassword(
+          req.params.id,
+          req.params.userId,
+          String(newPassword)
+        );
+        if (!result.ok) {
+          res.status(result.httpStatus).json({ ok: false, error: result.error, message: result.error });
+          return;
+        }
+        const company = store.getCompanyById(req.params.id);
+        store.addAuditRecord(
+          {
+            docId: req.params.id,
+            docTitle: `公司管理：${company?.name || req.params.id}`,
+            action: 'manage_company',
+            operatorId: req.authUser!.id,
+            operatorName: req.authUser!.name,
+            details: `重置公司「${company?.name || req.params.id}」管理员（ID: ${req.params.userId}）的登录密码`,
+            ipAddress: req.ip || '-',
+            deviceInfo: String(req.headers['user-agent'] || 'Web').slice(0, 120),
+            hash: `0x${createHash('sha256')
+              .update(`company:reset-pw:${req.params.id}:${req.params.userId}:${Date.now()}`)
+              .digest('hex')
+              .slice(0, 16)}`,
+          },
+          req.authCompany!.id
+        );
+        res.json({ ok: true });
+      } catch (err) {
+        handleStoreError(res, err, 'COMPANY_ADMIN_RESET_PASSWORD_FAILED');
+      }
+    }
+  );
+
+  // -------------------- Tenant-Isolated Files (Strictly requireAuth + company ownership) --------------------
+
+  app.get('/api/files/seals/:filename', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const fileName = req.params.filename;
+    const filePath = resolveSafeFileInFolder(store.paths.sealsDir, fileName);
     if (!filePath) {
       res.status(400).json({ error: 'INVALID_FILENAME' });
       return;
     }
-    try {
-      const buf = await fs.readFile(filePath);
-      res.setHeader('Content-Type', getContentTypeForFile(filePath));
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      res.send(buf);
-    } catch {
+    if (!store.canCompanyAccessFile('seals', fileName, req.authCompany!.id)) {
       res.status(404).json({ error: 'FILE_NOT_FOUND' });
-    }
-  });
-
-  app.get('/api/files/documents/:filename', async (req: Request, res: Response) => {
-    const filePath = resolveSafeFileInFolder(store.paths.documentsDir, req.params.filename);
-    if (!filePath) {
-      res.status(400).json({ error: 'INVALID_FILENAME' });
       return;
     }
     try {
@@ -626,20 +1095,44 @@ async function startServer() {
     }
   });
 
-  // SQLite REST API (metadata + auth + audit in SQLite; files on disk folders)
-  const dbJsonParser = express.json({ limit: '75mb' });
-
-  app.get('/api/db/storage/status', (_req: Request, res: Response) => {
-    res.json({ ok: true, ...store.getStatus() });
+  app.get('/api/files/documents/:filename', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const fileName = req.params.filename;
+    const filePath = resolveSafeFileInFolder(store.paths.documentsDir, fileName);
+    if (!filePath) {
+      res.status(400).json({ error: 'INVALID_FILENAME' });
+      return;
+    }
+    if (!store.canCompanyAccessFile('documents', fileName, req.authCompany!.id)) {
+      res.status(404).json({ error: 'FILE_NOT_FOUND' });
+      return;
+    }
+    try {
+      const buf = await fs.readFile(filePath);
+      res.setHeader('Content-Type', getContentTypeForFile(filePath));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(buf);
+    } catch {
+      res.status(404).json({ error: 'FILE_NOT_FOUND' });
+    }
   });
 
-  app.get('/api/db/bootstrap', (_req: Request, res: Response) => {
+  // -------------------- Tenant-Isolated SQLite REST API --------------------
+
+  app.get('/api/db/storage/status', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json({ ok: true, ...store.getStatus(req.authCompany!.id) });
+  });
+
+  app.get('/api/db/bootstrap', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     try {
+      const companyId = req.authCompany!.id;
       res.json({
-        users: store.listUsers(),
-        seals: store.listSeals(),
-        documents: store.listDocuments(),
-        auditRecords: store.listAuditRecords(250),
+        currentUser: req.authUser,
+        company: req.authCompany,
+        users: store.listUsers(companyId),
+        seals: store.listSeals(companyId),
+        documents: store.listDocuments(companyId),
+        auditRecords: store.listAuditRecords(250, companyId),
         storage: {
           engine: 'sqlite',
           dbPath: store.paths.dbPath,
@@ -652,193 +1145,315 @@ async function startServer() {
     }
   });
 
-  app.get('/api/db/users', (_req: Request, res: Response) => {
+  // Users (within own company)
+  app.get('/api/db/users', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     try {
-      res.json({ users: store.listUsers() });
+      res.json({ users: store.listUsers(req.authCompany!.id) });
     } catch (err) {
       res.status(500).json({ error: 'USERS_LIST_FAILED', message: (err as Error).message });
     }
   });
 
-  app.post('/api/db/auth/login', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const { account = '', password = '' } = (req.body || {}) as {
-        account?: string;
-        password?: string;
-      };
-      const result = store.authenticate(String(account), String(password));
-      if (!result.ok) {
-        res.status(401).json(result);
-        return;
+  app.get('/api/db/users/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const user = store.getUserById(req.params.id, req.authCompany!.id);
+    if (!user) {
+      res.status(404).json({ error: 'NOT_FOUND', message: '目标用户不存在' });
+      return;
+    }
+    res.json({ user });
+  });
+
+  app.put(
+    '/api/db/users/:id',
+    requireAuth,
+    requireCompanyAdmin,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const companyId = req.authCompany!.id;
+        // Force companyId to authenticated user's company and strip any privilege escalation attempts
+        const body = (req.body || {}) as Record<string, unknown>;
+        const payload = {
+          ...body,
+          id: req.params.id,
+          companyId,
+          isPlatformAdmin: false,
+        } as unknown as User & { password?: string };
+        const user = store.upsertUser(payload, companyId);
+        res.json({ user });
+      } catch (err) {
+        handleStoreError(res, err, 'USER_SAVE_FAILED');
       }
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({ ok: false, message: (err as Error).message });
     }
-  });
+  );
 
-  app.post('/api/db/auth/change-password', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const {
-        userId = '',
-        currentPassword = '',
-        newPassword = '',
-        confirmPassword = '',
-      } = (req.body || {}) as {
-        userId?: string;
-        currentPassword?: string;
-        newPassword?: string;
-        confirmPassword?: string;
-      };
-      const result = store.changeOwnPassword(
-        String(userId),
-        String(currentPassword),
-        String(newPassword),
-        String(confirmPassword)
-      );
-      if (!result.valid) {
-        res.status(400).json(result);
-        return;
+  app.post(
+    '/api/db/users/:id/reset-password',
+    requireAuth,
+    requireCompanyAdmin,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { newPassword = '' } = (req.body || {}) as { newPassword?: string };
+        const result = store.resetUserPassword(
+          req.params.id,
+          String(newPassword),
+          req.authCompany!.id
+        );
+        if (!result.ok) {
+          res.status(result.httpStatus || 400).json(result);
+          return;
+        }
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({ ok: false, error: (err as Error).message });
       }
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({ valid: false, error: (err as Error).message });
     }
-  });
+  );
 
-  app.put('/api/db/users/:id', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const payload = { ...(req.body || {}), id: req.params.id };
-      const user = store.upsertUser(payload);
-      res.json({ user });
-    } catch (err) {
-      res.status(400).json({ error: 'USER_SAVE_FAILED', message: (err as Error).message });
-    }
-  });
-
-  app.post('/api/db/users/:id/reset-password', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const { newPassword = '' } = (req.body || {}) as { newPassword?: string };
-      const result = store.resetUserPassword(req.params.id, String(newPassword));
-      if (!result.ok) {
-        res.status(400).json(result);
-        return;
+  app.delete(
+    '/api/db/users/:id',
+    requireAuth,
+    requireCompanyAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        if (req.params.id === req.authUser!.id) {
+          res.status(400).json({ error: 'BAD_REQUEST', message: '不能删除当前登录账号' });
+          return;
+        }
+        const deleted = store.deleteUser(req.params.id, req.authCompany!.id);
+        if (!deleted) {
+          res.status(404).json({ error: 'NOT_FOUND', message: '目标用户不存在' });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        handleStoreError(res, err, 'USER_DELETE_FAILED');
       }
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({ ok: false, error: (err as Error).message });
     }
-  });
+  );
 
-  app.delete('/api/db/users/:id', (req: Request, res: Response) => {
+  // Seals (within own company)
+  app.get('/api/db/seals', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     try {
-      const deleted = store.deleteUser(req.params.id);
-      res.json({ ok: deleted });
-    } catch (err) {
-      res.status(500).json({ error: 'USER_DELETE_FAILED', message: (err as Error).message });
-    }
-  });
-
-  app.get('/api/db/seals', (_req: Request, res: Response) => {
-    try {
-      res.json({ seals: store.listSeals() });
+      res.json({ seals: store.listSeals(req.authCompany!.id) });
     } catch (err) {
       res.status(500).json({ error: 'SEALS_LIST_FAILED', message: (err as Error).message });
     }
   });
 
-  app.put('/api/db/seals/:id', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const payload = { ...(req.body || {}), id: req.params.id };
-      const seal = store.upsertSeal(payload);
-      res.json({ seal });
-    } catch (err) {
-      res.status(400).json({ error: 'SEAL_SAVE_FAILED', message: (err as Error).message });
+  app.get('/api/db/seals/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const seal = store.getSealById(req.params.id, req.authCompany!.id);
+    if (!seal) {
+      res.status(404).json({ error: 'NOT_FOUND', message: '目标印章不存在' });
+      return;
     }
+    res.json({ seal });
   });
 
-  app.delete('/api/db/seals/:id', (req: Request, res: Response) => {
-    try {
-      const deleted = store.deleteSeal(req.params.id);
-      res.json({ ok: deleted });
-    } catch (err) {
-      res.status(500).json({ error: 'SEAL_DELETE_FAILED', message: (err as Error).message });
+  app.put(
+    '/api/db/seals/:id',
+    requireAuth,
+    requireCompanyAdmin,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const companyId = req.authCompany!.id;
+        const payload = {
+          ...(req.body || {}),
+          id: req.params.id,
+          companyId,
+        };
+        const seal = store.upsertSeal(payload, companyId);
+        res.json({ seal });
+      } catch (err) {
+        handleStoreError(res, err, 'SEAL_SAVE_FAILED');
+      }
     }
-  });
+  );
 
-  app.get('/api/db/documents', (_req: Request, res: Response) => {
+  app.delete(
+    '/api/db/seals/:id',
+    requireAuth,
+    requireCompanyAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const deleted = store.deleteSeal(req.params.id, req.authCompany!.id);
+        if (!deleted) {
+          res.status(404).json({ error: 'NOT_FOUND', message: '目标印章不存在' });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        handleStoreError(res, err, 'SEAL_DELETE_FAILED');
+      }
+    }
+  );
+
+  // Documents (within own company)
+  app.get('/api/db/documents', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     try {
-      res.json({ documents: store.listDocuments() });
+      res.json({ documents: store.listDocuments(req.authCompany!.id) });
     } catch (err) {
       res.status(500).json({ error: 'DOCUMENTS_LIST_FAILED', message: (err as Error).message });
     }
   });
 
-  app.put('/api/db/documents/:id', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const payload = { ...(req.body || {}), id: req.params.id };
-      const document = store.upsertDocument(payload);
-      res.json({ document });
-    } catch (err) {
-      res.status(400).json({ error: 'DOCUMENT_SAVE_FAILED', message: (err as Error).message });
+  app.get('/api/db/documents/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const doc = store.getDocumentById(req.params.id, req.authCompany!.id);
+    if (!doc) {
+      res.status(404).json({ error: 'NOT_FOUND', message: '目标文档不存在' });
+      return;
     }
+    res.json({ document: doc });
   });
 
-  app.patch('/api/db/documents/:id/stamps', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const {
-        stamps = [],
-        status = 'pending',
-        auditHash = '',
-        updatedAt,
-      } = (req.body || {}) as {
-        stamps?: unknown[];
-        status?: 'draft' | 'pending' | 'signed' | 'archived';
-        auditHash?: string;
-        updatedAt?: string;
-      };
-      const updated = store.updateDocumentStamps(
-        req.params.id,
-        Array.isArray(stamps) ? (stamps as never[]) : [],
-        status,
-        String(auditHash || ''),
-        updatedAt
-      );
-      if (!updated) {
-        res.status(404).json({ error: 'DOCUMENT_NOT_FOUND' });
-        return;
+  app.put(
+    '/api/db/documents/:id',
+    requireAuth,
+    requireWriteRole,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const companyId = req.authCompany!.id;
+        const payload = {
+          ...(req.body || {}),
+          id: req.params.id,
+          companyId,
+        };
+        const document = store.upsertDocument(payload, companyId);
+        res.json({ document });
+      } catch (err) {
+        handleStoreError(res, err, 'DOCUMENT_SAVE_FAILED');
       }
-      res.json({ document: updated });
-    } catch (err) {
-      res.status(400).json({ error: 'STAMPS_UPDATE_FAILED', message: (err as Error).message });
     }
-  });
+  );
 
-  app.delete('/api/db/documents/:id', (req: Request, res: Response) => {
-    try {
-      const deleted = store.deleteDocument(req.params.id);
-      res.json({ ok: deleted });
-    } catch (err) {
-      res.status(500).json({ error: 'DOCUMENT_DELETE_FAILED', message: (err as Error).message });
+  app.patch(
+    '/api/db/documents/:id/stamps',
+    requireAuth,
+    requireWriteRole,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const companyId = req.authCompany!.id;
+        const existingDoc = store.getDocumentById(req.params.id, companyId);
+        if (!existingDoc) {
+          res.status(404).json({ error: 'DOCUMENT_NOT_FOUND', message: '目标文档不存在' });
+          return;
+        }
+
+        const {
+          stamps = [],
+          status = 'pending',
+          auditHash = '',
+          updatedAt,
+        } = (req.body || {}) as {
+          stamps?: PlacedStamp[];
+          status?: 'draft' | 'pending' | 'signed' | 'archived';
+          auditHash?: string;
+          updatedAt?: string;
+        };
+
+        const incomingStamps = Array.isArray(stamps) ? stamps : [];
+        const existingStampSealById = new Map(
+          (existingDoc.stamps || []).map((s) => [s.id, s.sealId])
+        );
+        const companySealsById = new Map(
+          store.listSeals(companyId).map((s) => [s.id, s])
+        );
+
+        for (const st of incomingStamps) {
+          if (!st || st.isSignature) continue;
+          const sealId = String(st.sealId || '');
+          const seal = companySealsById.get(sealId);
+          if (!seal) {
+            res.status(404).json({
+              error: 'SEAL_NOT_FOUND',
+              message: '所选印章不存在或不属于当前公司',
+            });
+            return;
+          }
+          // Preserve stamps already placed on the document by another authorized user; enforce permission on new/re-assigned stamps
+          const wasAlreadyOnDoc = existingStampSealById.get(st.id) === sealId;
+          if (!wasAlreadyOnDoc && !canUserUseSeal(req.authUser!, seal)) {
+            res.status(403).json({
+              error: 'SEAL_NOT_AUTHORIZED',
+              message: `您未被授权使用印章「${seal.name}」或该印章已停用`,
+            });
+            return;
+          }
+        }
+
+        const updated = store.updateDocumentStamps(
+          req.params.id,
+          incomingStamps,
+          status,
+          String(auditHash || ''),
+          updatedAt,
+          companyId
+        );
+        if (!updated) {
+          res.status(404).json({ error: 'DOCUMENT_NOT_FOUND' });
+          return;
+        }
+        res.json({ document: updated, seals: store.listSeals(companyId) });
+      } catch (err) {
+        handleStoreError(res, err, 'STAMPS_UPDATE_FAILED');
+      }
     }
-  });
+  );
 
-  app.get('/api/db/audit-records', (_req: Request, res: Response) => {
+  app.delete(
+    '/api/db/documents/:id',
+    requireAuth,
+    requireWriteRole,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const deleted = store.deleteDocument(req.params.id, req.authCompany!.id);
+        if (!deleted) {
+          res.status(404).json({ error: 'NOT_FOUND', message: '目标文档不存在' });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        handleStoreError(res, err, 'DOCUMENT_DELETE_FAILED');
+      }
+    }
+  );
+
+  // Audit records (within own company)
+  app.get('/api/db/audit-records', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     try {
-      res.json({ auditRecords: store.listAuditRecords(250) });
+      res.json({ auditRecords: store.listAuditRecords(250, req.authCompany!.id) });
     } catch (err) {
       res.status(500).json({ error: 'AUDIT_LIST_FAILED', message: (err as Error).message });
     }
   });
 
-  app.post('/api/db/audit-records', dbJsonParser, (req: Request, res: Response) => {
-    try {
-      const auditRecord = store.addAuditRecord(req.body || {});
-      res.json({ auditRecord });
-    } catch (err) {
-      res.status(400).json({ error: 'AUDIT_CREATE_FAILED', message: (err as Error).message });
+  app.post(
+    '/api/db/audit-records',
+    requireAuth,
+    dbJsonParser,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const companyId = req.authCompany!.id;
+        const body = (req.body || {}) as Record<string, unknown>;
+        const auditRecord = store.addAuditRecord(
+          {
+            ...body,
+            companyId,
+            operatorId: req.authUser!.id,
+            operatorName: req.authUser!.name,
+          },
+          companyId
+        );
+        res.json({ auditRecord });
+      } catch (err) {
+        handleStoreError(res, err, 'AUDIT_CREATE_FAILED');
+      }
     }
-  });
+  );
 
   const officeRawParser = express.raw({
     type: [
@@ -912,16 +1527,16 @@ async function startServer() {
     }
   };
 
-  app.post('/api/office-to-pdf', officeRawParser, officeJsonParser, handleOfficeToPdf);
-  app.post('/api/docx-to-pdf', officeRawParser, officeJsonParser, handleOfficeToPdf);
+  app.post('/api/office-to-pdf', requireAuth, officeRawParser, officeJsonParser, handleOfficeToPdf);
+  app.post('/api/docx-to-pdf', requireAuth, officeRawParser, officeJsonParser, handleOfficeToPdf);
 
-  app.get('/api/sample-pdf/:docId', async (req: Request, res: Response) => {
+  app.get('/api/sample-pdf/:docId', requireAuth, async (req: Request, res: Response) => {
     try {
       const pipeline = await getCurrentEnginePipeline();
       if (pipeline.availableEngines.length === 0) {
         res.setHeader('X-Pdf-Engine-Available', 'false');
         res.setHeader('Access-Control-Expose-Headers', 'X-Pdf-Engine-Available');
-        res.setHeader('Cache-Control', 'public, max-age=60');
+        res.setHeader('Cache-Control', 'private, max-age=60');
         res.status(204).end();
         return;
       }
@@ -935,7 +1550,7 @@ async function startServer() {
       res.setHeader('X-Conversion-Engine', engine);
       res.setHeader('X-Pdf-Engine-Available', 'true');
       res.setHeader('Access-Control-Expose-Headers', 'X-Conversion-Engine, X-Pdf-Engine-Available');
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
       res.send(pdfBuffer);
     } catch (err) {
       const errorObj = err as Error & { code?: string };
@@ -948,7 +1563,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/sample-docx/:docId', async (req: Request, res: Response) => {
+  app.get('/api/sample-docx/:docId', requireAuth, async (req: Request, res: Response) => {
     try {
       const docxBuffer = await getSampleDocxBuffer(req.params.docId);
       if (!docxBuffer) {
@@ -956,7 +1571,7 @@ async function startServer() {
         return;
       }
       res.setHeader('Content-Type', getOfficeContentType('docx'));
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
       res.send(docxBuffer);
     } catch (err) {
       res.status(500).json({ error: 'SAMPLE_DOCX_FAILED', message: (err as Error).message });

@@ -1,29 +1,22 @@
 import React, { Suspense, useState, useEffect, useRef } from 'react';
-import {
+import type {
   User,
   Seal,
   DocumentItem,
   AuditRecord,
   PlacedStamp,
 } from './types/index.ts';
-import { Header } from './components/Header.tsx';
+import { Header, type AppTab } from './components/Header.tsx';
 import { MobileBottomNav } from './components/MobileBottomNav.tsx';
-import { StampingWorkspace } from './components/StampingWorkspace.tsx';
+import {
+  StampingWorkspace,
+  clearStampingWorkspaceMemoryCaches,
+} from './components/StampingWorkspace.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
-import { cleanDocumentContent } from './utils/binaryUtils.ts';
 import {
   AUTH_SESSION_STORAGE_KEY,
-  PendingUserSyncState,
-  authenticateUser,
-  buildDefaultAdminUser,
-  createAuthSessionRecord,
-  ensureBootstrapUsers,
-  hashPassword,
-  mergeCloudAndLocalUsers,
-  resolveAuthenticatedUserFromSession,
   sanitizeUserForFirestore,
-  validatePasswordChange,
 } from './utils/authCore.ts';
 
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
@@ -33,34 +26,24 @@ import {
   normalizeDocumentRecord,
   normalizeSealRecord,
   normalizeUserRecord,
-  safeJsonParseArray,
 } from './utils/dataNormalization.ts';
-import { inferDocumentFileType } from './utils/nativePdfEngine.ts';
-import { loadBinaryFromIndexedDB } from './utils/idbCache.ts';
+import { clearAllIndexedDBCache } from './utils/idbCache.ts';
 import {
-  prepareDocumentForPersistence,
-  mergeCloudAndLocalDocuments,
   resolveActiveDocId,
   rehydrateStampsWithSeals,
   PENDING_DOC_SYNC_KEY,
-  type PendingDocSyncState,
-  dehydrateStampsForStorage,
-  getPendingDocSyncIds,
   stripUndefinedFields,
 } from './utils/documentStorageCore.ts';
-import {
-  PENDING_SEAL_SYNC_KEY,
-  type PendingSealSyncState,
-  mergeCloudAndLocalSeals,
-  getPendingSealSyncIds,
-} from './utils/sealSyncCore.ts';
+import { PENDING_SEAL_SYNC_KEY } from './utils/sealSyncCore.ts';
 import {
   apiChangeOwnPassword,
   apiCreateAuditRecord,
   apiDeleteDocument,
   apiDeleteSeal,
   apiDeleteUser,
+  apiGetCurrentSession,
   apiLogin,
+  apiLogout,
   apiResetUserPassword,
   apiSaveDocument,
   apiUpdateDocumentStamps,
@@ -68,6 +51,7 @@ import {
   apiUpsertUser,
   fetchBootstrapData,
   hydrateDocumentBinaryFromServer,
+  setOnUnauthorizedHandler,
 } from './utils/sqliteApiClient.ts';
 
 const DocumentListView = lazyWithRetry(
@@ -86,338 +70,56 @@ const AuditLogView = lazyWithRetry(
   () => import('./components/AuditLogView.tsx').then((m) => ({ default: m.AuditLogView })),
   '防篡改存证审计日志'
 );
+const CompanyManagementView = lazyWithRetry(
+  () =>
+    import('./components/CompanyManagementView.tsx').then((m) => ({
+      default: m.CompanyManagementView,
+    })),
+  '公司租户管理'
+);
 
 const PENDING_USER_SYNC_KEY = 'signcraft_pending_user_sync_v1';
 
-function loadPendingUserSync(): PendingUserSyncState {
+const LEGACY_LOCAL_STORAGE_KEYS = [
+  'signcraft_users',
+  'signcraft_seals',
+  'signcraft_docs',
+  'signcraft_audit_logs',
+  'signcraft_current_doc_id',
+  'signcraft_current_user_id',
+  AUTH_SESSION_STORAGE_KEY,
+  PENDING_USER_SYNC_KEY,
+  PENDING_DOC_SYNC_KEY,
+  PENDING_SEAL_SYNC_KEY,
+];
+
+function purgeLegacyLocalStorage(): void {
   try {
-    const raw = localStorage.getItem(PENDING_USER_SYNC_KEY);
-    if (!raw) return { upserts: {}, deletes: [] };
-    const parsed = JSON.parse(raw) as Partial<PendingUserSyncState>;
-    return {
-      upserts: parsed.upserts && typeof parsed.upserts === 'object' ? parsed.upserts : {},
-      deletes: Array.isArray(parsed.deletes) ? parsed.deletes : [],
-    };
+    for (const key of LEGACY_LOCAL_STORAGE_KEYS) {
+      localStorage.removeItem(key);
+    }
   } catch {
-    return { upserts: {}, deletes: [] };
-  }
-}
-
-function savePendingUserSync(state: PendingUserSyncState): void {
-  try {
-    localStorage.setItem(PENDING_USER_SYNC_KEY, JSON.stringify(state));
-  } catch {}
-}
-
-function markPendingUserUpsert(user: User): void {
-  const current = loadPendingUserSync();
-  current.upserts[user.id] = user;
-  current.deletes = current.deletes.filter((id) => id !== user.id);
-  savePendingUserSync(current);
-}
-
-function markPendingUserDelete(userId: string): void {
-  const current = loadPendingUserSync();
-  delete current.upserts[userId];
-  if (!current.deletes.includes(userId)) {
-    current.deletes.push(userId);
-  }
-  savePendingUserSync(current);
-}
-
-function clearPendingUserUpsert(userId: string): void {
-  const current = loadPendingUserSync();
-  if (current.upserts[userId]) {
-    delete current.upserts[userId];
-    savePendingUserSync(current);
-  }
-}
-
-function clearPendingUserDelete(userId: string): void {
-  const current = loadPendingUserSync();
-  if (current.deletes.includes(userId)) {
-    current.deletes = current.deletes.filter((id) => id !== userId);
-    savePendingUserSync(current);
-  }
-}
-
-function getPendingSyncIdsFromState(state: PendingUserSyncState): string[] {
-  return Array.from(new Set([...Object.keys(state.upserts), ...state.deletes]));
-}
-
-function loadPendingSealSync(): PendingSealSyncState {
-  try {
-    const raw = localStorage.getItem(PENDING_SEAL_SYNC_KEY);
-    if (!raw) return { upserts: {}, deletes: [] };
-    const parsed = JSON.parse(raw) as Partial<PendingSealSyncState>;
-    return {
-      upserts: parsed.upserts && typeof parsed.upserts === 'object' ? parsed.upserts : {},
-      deletes: Array.isArray(parsed.deletes) ? parsed.deletes : [],
-    };
-  } catch {
-    return { upserts: {}, deletes: [] };
-  }
-}
-
-function savePendingSealSync(state: PendingSealSyncState): void {
-  try {
-    localStorage.setItem(PENDING_SEAL_SYNC_KEY, JSON.stringify(state));
-  } catch {}
-}
-
-function markPendingSealUpsert(seal: Seal): void {
-  const current = loadPendingSealSync();
-  current.upserts[seal.id] = seal;
-  current.deletes = current.deletes.filter((id) => id !== seal.id);
-  savePendingSealSync(current);
-}
-
-function markPendingSealDelete(sealId: string): void {
-  const current = loadPendingSealSync();
-  delete current.upserts[sealId];
-  if (!current.deletes.includes(sealId)) {
-    current.deletes.push(sealId);
-  }
-  savePendingSealSync(current);
-}
-
-function clearPendingSealUpsert(sealId: string): void {
-  const current = loadPendingSealSync();
-  if (current.upserts[sealId]) {
-    delete current.upserts[sealId];
-    savePendingSealSync(current);
-  }
-}
-
-function clearPendingSealDelete(sealId: string): void {
-  const current = loadPendingSealSync();
-  if (current.deletes.includes(sealId)) {
-    current.deletes = current.deletes.filter((id) => id !== sealId);
-    savePendingSealSync(current);
-  }
-}
-
-function loadPendingDocSync(): PendingDocSyncState {
-  try {
-    const raw = localStorage.getItem(PENDING_DOC_SYNC_KEY);
-    if (!raw) return { upsertIds: [], dirtyStampsByDocId: {}, deletes: [] };
-    const parsed = JSON.parse(raw) as Partial<PendingDocSyncState>;
-    return {
-      upsertIds: Array.isArray(parsed.upsertIds) ? parsed.upsertIds : [],
-      dirtyStampsByDocId:
-        parsed.dirtyStampsByDocId && typeof parsed.dirtyStampsByDocId === 'object'
-          ? parsed.dirtyStampsByDocId
-          : {},
-      deletes: Array.isArray(parsed.deletes) ? parsed.deletes : [],
-    };
-  } catch {
-    return { upsertIds: [], dirtyStampsByDocId: {}, deletes: [] };
-  }
-}
-
-function savePendingDocSync(state: PendingDocSyncState): void {
-  try {
-    localStorage.setItem(PENDING_DOC_SYNC_KEY, JSON.stringify(state));
-  } catch {}
-}
-
-function markPendingDocUpsert(docId: string): void {
-  const current = loadPendingDocSync();
-  if (!current.upsertIds.includes(docId)) {
-    current.upsertIds.push(docId);
-  }
-  current.deletes = current.deletes.filter((id) => id !== docId);
-  savePendingDocSync(current);
-}
-
-function clearPendingDocUpsert(docId: string): void {
-  const current = loadPendingDocSync();
-  if (current.upsertIds.includes(docId)) {
-    current.upsertIds = current.upsertIds.filter((id) => id !== docId);
-    savePendingDocSync(current);
-  }
-}
-
-function markPendingDocDirtyStamps(
-  docId: string,
-  stamps: PlacedStamp[],
-  status: DocumentItem['status'],
-  auditHash: string,
-  updatedAt: string
-): void {
-  const current = loadPendingDocSync();
-  if (!current.deletes.includes(docId)) {
-    current.dirtyStampsByDocId[docId] = {
-      stamps: dehydrateStampsForStorage(stamps),
-      status,
-      auditHash: auditHash || '',
-      updatedAt,
-    };
-    savePendingDocSync(current);
-  }
-}
-
-function clearPendingDocDirtyStamps(docId: string): void {
-  const current = loadPendingDocSync();
-  if (current.dirtyStampsByDocId[docId]) {
-    delete current.dirtyStampsByDocId[docId];
-    savePendingDocSync(current);
-  }
-}
-
-function markPendingDocDelete(docId: string): void {
-  const current = loadPendingDocSync();
-  current.upsertIds = current.upsertIds.filter((id) => id !== docId);
-  delete current.dirtyStampsByDocId[docId];
-  if (!current.deletes.includes(docId)) {
-    current.deletes.push(docId);
-  }
-  savePendingDocSync(current);
-}
-
-function clearPendingDocDelete(docId: string): void {
-  const current = loadPendingDocSync();
-  if (current.deletes.includes(docId)) {
-    current.deletes = current.deletes.filter((id) => id !== docId);
-    savePendingDocSync(current);
+    // Non-fatal
   }
 }
 
 export default function App() {
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [isServerSynced, setIsServerSynced] = useState<boolean>(true);
   const [serverLoaded, setServerLoaded] = useState<boolean>(false);
-  const [pendingSyncUserIds, setPendingSyncUserIds] = useState<string[]>(() =>
-    getPendingSyncIdsFromState(loadPendingUserSync())
-  );
-  const [isSyncingUsers, setIsSyncingUsers] = useState<boolean>(false);
-  const [pendingSyncSealIds, setPendingSyncSealIds] = useState<string[]>(() =>
-    getPendingSealSyncIds(loadPendingSealSync())
-  );
-  const [isSyncingSeals, setIsSyncingSeals] = useState<boolean>(false);
-  const [pendingSyncDocIds, setPendingSyncDocIds] = useState<string[]>(() =>
-    getPendingDocSyncIds(loadPendingDocSync())
-  );
-  const [isSyncingDocs, setIsSyncingDocs] = useState<boolean>(false);
 
-  // Users state
-  const [users, setUsers] = useState<User[]>(() => {
-    const defaultUsers = [buildDefaultAdminUser([])];
-    const parsed = safeJsonParseArray<User>(
-      (() => {
-        try {
-          return localStorage.getItem('signcraft_users');
-        } catch {
-          return null;
-        }
-      })(),
-      defaultUsers,
-      normalizeUserRecord
-    );
-    return ensureBootstrapUsers(parsed.length > 0 ? parsed : defaultUsers).users;
-  });
-
-  // Strictly require an authenticated session
-  const [authenticatedUserId, setAuthenticatedUserId] = useState<string | null>(() => {
-    try {
-      const rawSession = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
-      const defaultUsers = [buildDefaultAdminUser([])];
-      const parsedUsers = safeJsonParseArray<User>(
-        localStorage.getItem('signcraft_users'),
-        defaultUsers,
-        normalizeUserRecord
-      );
-      const bootstrapped = ensureBootstrapUsers(
-        parsedUsers.length > 0 ? parsedUsers : defaultUsers
-      ).users;
-      const resolved = resolveAuthenticatedUserFromSession(rawSession, bootstrapped);
-      return resolved ? resolved.id : null;
-    } catch {
-      return null;
-    }
-  });
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [users, setUsers] = useState<User[]>([]);
+  const [seals, setSeals] = useState<Seal[]>([]);
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditRecord[]>([]);
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
 
-  const currentUser: User | null = authenticatedUserId
-    ? users.find((u) => u.id === authenticatedUserId && u.status !== 'disabled') || null
-    : null;
-
-  // Seals state
-  const [seals, setSeals] = useState<Seal[]>(() => {
-    try {
-      const parsed = safeJsonParseArray<Seal>(
-        localStorage.getItem('signcraft_seals'),
-        [],
-        normalizeSealRecord
-      );
-      return parsed;
-    } catch {
-      return [];
-    }
-  });
-
-  // Documents state
-  const [documents, setDocuments] = useState<DocumentItem[]>(() => {
-    try {
-      const saved = localStorage.getItem('signcraft_docs');
-      if (saved) {
-        const parsed = safeJsonParseArray<DocumentItem>(
-          saved,
-          [],
-          normalizeDocumentRecord
-        );
-        const pendingDoc = loadPendingDocSync();
-        const deletedSet = new Set(pendingDoc.deletes);
-        const filtered = parsed.filter((d) => !deletedSet.has(d.id));
-        return filtered.map((d) => {
-          const content = cleanDocumentContent(d.content);
-          const dirty = pendingDoc.dirtyStampsByDocId[d.id];
-          const stamps = dirty ? dirty.stamps : d.stamps || [];
-          return {
-            ...d,
-            stamps: rehydrateStampsWithSeals(stamps, seals),
-            status: dirty ? dirty.status : d.status,
-            auditHash: dirty ? dirty.auditHash : d.auditHash,
-            updatedAt: dirty ? dirty.updatedAt : d.updatedAt,
-            content,
-            fileType: inferDocumentFileType(d.fileType, d.title),
-            fileName: d.fileName || d.title,
-          };
-        });
-      }
-    } catch {}
-    return [];
-  });
-
-  // Audit Logs state
-  const [auditLogs, setAuditLogs] = useState<AuditRecord[]>(() => {
-    try {
-      return safeJsonParseArray<AuditRecord>(
-        localStorage.getItem('signcraft_audit_logs'),
-        [],
-        normalizeAuditRecord
-      );
-    } catch {
-      return [];
-    }
-  });
-
-  const [activeTab, setActiveTab] = useState<'workspace' | 'documents' | 'seals' | 'users' | 'audit'>('workspace');
-  const [currentDocId, setCurrentDocId] = useState<string>(() => {
-    try {
-      return localStorage.getItem('signcraft_current_doc_id') || '';
-    } catch {
-      return '';
-    }
-  });
+  const [activeTab, setActiveTab] = useState<AppTab>('workspace');
+  const [currentDocId, setCurrentDocId] = useState<string>('');
   const [isMobilePreview, setIsMobilePreview] = useState<boolean>(false);
 
-  const pendingUploadIdsRef = useRef<Set<string>>(new Set());
-  const deletingDocIdsRef = useRef<Set<string>>(new Set());
   const stampSyncTimersRef = useRef<Map<string, number>>(new Map());
-  const flushingUsersRef = useRef<boolean>(false);
-  const flushingSealsRef = useRef<boolean>(false);
-  const flushingDocsRef = useRef<boolean>(false);
-
   const usersRef = useRef<User[]>(users);
   usersRef.current = users;
   const documentsRef = useRef<DocumentItem[]>(documents);
@@ -425,56 +127,32 @@ export default function App() {
   const sealsRef = useRef<Seal[]>(seals);
   sealsRef.current = seals;
   const currentDocIdRef = useRef<string>(currentDocId);
+  currentDocIdRef.current = currentDocId;
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
 
-  const refreshPendingSyncIds = () => {
-    setPendingSyncUserIds(getPendingSyncIdsFromState(loadPendingUserSync()));
-  };
-  const refreshPendingSealSyncIds = () => {
-    setPendingSyncSealIds(getPendingSealSyncIds(loadPendingSealSync()));
-  };
-  const refreshPendingDocSyncIds = () => {
-    setPendingSyncDocIds(getPendingDocSyncIds(loadPendingDocSync()));
-  };
+  const clearAllClientSessionData = () => {
+    stampSyncTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    stampSyncTimersRef.current.clear();
+    purgeLegacyLocalStorage();
+    clearStampingWorkspaceMemoryCaches();
+    void clearAllIndexedDBCache();
 
-  const commitUsersUpdate = (updater: (prev: User[]) => User[]): User[] => {
-    const nextUsers = updater(usersRef.current);
-    usersRef.current = nextUsers;
-    setUsers(nextUsers);
-    try {
-      localStorage.setItem('signcraft_users', JSON.stringify(nextUsers));
-    } catch {}
-    return nextUsers;
-  };
+    usersRef.current = [];
+    sealsRef.current = [];
+    documentsRef.current = [];
+    currentDocIdRef.current = '';
+    currentUserRef.current = null;
 
-  const commitDocumentsUpdate = (updater: (prev: DocumentItem[]) => DocumentItem[]): DocumentItem[] => {
-    const nextDocs = updater(documentsRef.current);
-    documentsRef.current = nextDocs;
-    setDocuments(nextDocs);
-    try {
-      const compactDocs = nextDocs.map((d) => prepareDocumentForPersistence(d).localStorageDoc);
-      localStorage.setItem('signcraft_docs', JSON.stringify(compactDocs));
-    } catch {}
-    return nextDocs;
+    setCurrentUser(null);
+    setUsers([]);
+    setSeals([]);
+    setDocuments([]);
+    setAuditLogs([]);
+    setCurrentDocId('');
+    setActiveTab('workspace');
+    setShowChangePasswordModal(false);
   };
-
-  const commitSealsUpdate = (updater: (prev: Seal[]) => Seal[]): Seal[] => {
-    const nextSeals = updater(sealsRef.current);
-    sealsRef.current = nextSeals;
-    setSeals(nextSeals);
-    try {
-      localStorage.setItem('signcraft_seals', JSON.stringify(nextSeals));
-    } catch {}
-    return nextSeals;
-  };
-
-  useEffect(() => {
-    currentDocIdRef.current = currentDocId;
-    try {
-      if (currentDocId) {
-        localStorage.setItem('signcraft_current_doc_id', currentDocId);
-      }
-    } catch {}
-  }, [currentDocId]);
 
   useEffect(() => {
     return () => {
@@ -489,56 +167,54 @@ export default function App() {
       setServerLoaded(true);
       setIsServerSynced(true);
 
+      if (payload.currentUser) {
+        const normalizedMe = normalizeUserRecord(payload.currentUser);
+        if (normalizedMe) {
+          currentUserRef.current = normalizedMe;
+          setCurrentUser(normalizedMe);
+        }
+      }
+
       const serverUsers = (payload.users || [])
         .map((u) => normalizeUserRecord(u))
         .filter((u): u is User => u !== null);
-      const pendingUsers = loadPendingUserSync();
-      const mergedUsers = mergeCloudAndLocalUsers(serverUsers, usersRef.current, pendingUsers);
-      commitUsersUpdate(() => mergedUsers.users);
+      usersRef.current = serverUsers;
+      setUsers(serverUsers);
 
       const serverSeals = (payload.seals || [])
         .map((s) => normalizeSealRecord(s))
         .filter((s): s is Seal => s !== null);
-      const pendingSeals = loadPendingSealSync();
-      const mergedSeals = mergeCloudAndLocalSeals(serverSeals, sealsRef.current, pendingSeals);
-      commitSealsUpdate(() => mergedSeals);
+      sealsRef.current = serverSeals;
+      setSeals(serverSeals);
 
-      const pendingDocs = loadPendingDocSync();
+      const prevBinaryById = new Map<string, string>();
+      for (const prevDoc of documentsRef.current) {
+        if (prevDoc.rawFileBase64) {
+          prevBinaryById.set(prevDoc.id, prevDoc.rawFileBase64);
+        }
+      }
+
       const serverDocs = (payload.documents || [])
         .map((d) => normalizeDocumentRecord(d))
         .filter((d): d is DocumentItem => d !== null)
         .map((d) => ({
           ...d,
-          stamps: rehydrateStampsWithSeals(d.stamps || [], mergedSeals),
+          rawFileBase64: prevBinaryById.get(d.id),
+          stamps: rehydrateStampsWithSeals(d.stamps || [], serverSeals),
         }));
+      documentsRef.current = serverDocs;
+      setDocuments(serverDocs);
 
-      const mergedDocs = mergeCloudAndLocalDocuments(
-        serverDocs,
-        documentsRef.current,
-        new Set([...pendingUploadIdsRef.current, ...pendingDocs.upsertIds]),
-        new Set([...deletingDocIdsRef.current, ...pendingDocs.deletes]),
-        pendingDocs.dirtyStampsByDocId
-      ).map((docItem) => ({
-        ...docItem,
-        stamps: rehydrateStampsWithSeals(docItem.stamps || [], mergedSeals),
-      }));
-      commitDocumentsUpdate(() => mergedDocs);
-
-      const nextActiveId = resolveActiveDocId(
-        currentDocIdRef.current,
-        mergedDocs,
-        ''
-      );
-      if (nextActiveId && nextActiveId !== currentDocIdRef.current) {
+      const nextActiveId = resolveActiveDocId(currentDocIdRef.current, serverDocs, '');
+      if (nextActiveId !== currentDocIdRef.current) {
+        currentDocIdRef.current = nextActiveId;
         setCurrentDocId(nextActiveId);
       }
 
-      if (Array.isArray(payload.auditRecords)) {
-        const normalizedAudit = payload.auditRecords
-          .map((r, idx) => normalizeAuditRecord(r, idx))
-          .filter((r): r is AuditRecord => r !== null);
-        setAuditLogs(normalizedAudit);
-      }
+      const normalizedAudit = (payload.auditRecords || [])
+        .map((r, idx) => normalizeAuditRecord(r, idx))
+        .filter((r): r is AuditRecord => r !== null);
+      setAuditLogs(normalizedAudit);
 
       return true;
     } catch (err) {
@@ -549,183 +225,46 @@ export default function App() {
     }
   };
 
-  const flushPendingUserSyncToServer = async (): Promise<void> => {
-    if (flushingUsersRef.current) return;
-    flushingUsersRef.current = true;
-    setIsSyncingUsers(true);
-    try {
-      const pending = loadPendingUserSync();
-      for (const user of Object.values(pending.upserts)) {
-        const saved = await apiUpsertUser(user);
-        clearPendingUserUpsert(saved.id);
-      }
-      for (const userId of pending.deletes) {
-        await apiDeleteUser(userId);
-        clearPendingUserDelete(userId);
-      }
-      refreshPendingSyncIds();
-      await syncFromSqliteServer();
-    } catch (err) {
-      console.error('Failed syncing pending users to SQLite:', err);
-      setIsServerSynced(false);
-    } finally {
-      flushingUsersRef.current = false;
-      setIsSyncingUsers(false);
-    }
-  };
-
-  const flushPendingSealSyncToServer = async (): Promise<void> => {
-    if (flushingSealsRef.current) return;
-    flushingSealsRef.current = true;
-    setIsSyncingSeals(true);
-    try {
-      const pending = loadPendingSealSync();
-      for (const seal of Object.values(pending.upserts)) {
-        const saved = await apiUpsertSeal(seal);
-        clearPendingSealUpsert(saved.id);
-      }
-      for (const sealId of pending.deletes) {
-        await apiDeleteSeal(sealId);
-        clearPendingSealDelete(sealId);
-      }
-      refreshPendingSealSyncIds();
-      await syncFromSqliteServer();
-    } catch (err) {
-      console.error('Failed syncing pending seals to SQLite:', err);
-      setIsServerSynced(false);
-    } finally {
-      flushingSealsRef.current = false;
-      setIsSyncingSeals(false);
-    }
-  };
-
-  const flushPendingDocSyncToServer = async (): Promise<void> => {
-    if (flushingDocsRef.current) return;
-    flushingDocsRef.current = true;
-    setIsSyncingDocs(true);
-    try {
-      const pending = loadPendingDocSync();
-      for (const docId of pending.upsertIds) {
-        const docItem = documentsRef.current.find((d) => d.id === docId);
-        if (!docItem) {
-          clearPendingDocUpsert(docId);
-          continue;
-        }
-        let docToSave = docItem;
-        if (!docItem.rawFileBase64) {
-          const cached = await loadBinaryFromIndexedDB(docId);
-          if (cached) docToSave = { ...docItem, rawFileBase64: cached };
-        }
-        await apiSaveDocument(docToSave);
-        clearPendingDocUpsert(docId);
-        clearPendingDocDirtyStamps(docId);
-      }
-
-      for (const [docId, patch] of Object.entries(pending.dirtyStampsByDocId)) {
-        await apiUpdateDocumentStamps(docId, patch.stamps, patch.status, patch.auditHash);
-        clearPendingDocDirtyStamps(docId);
-      }
-
-      for (const docId of pending.deletes) {
-        await apiDeleteDocument(docId);
-        clearPendingDocDelete(docId);
-        deletingDocIdsRef.current.delete(docId);
-      }
-
-      refreshPendingDocSyncIds();
-      await syncFromSqliteServer();
-    } catch (err) {
-      console.error('Failed syncing pending documents to SQLite:', err);
-      setIsServerSynced(false);
-    } finally {
-      flushingDocsRef.current = false;
-      setIsSyncingDocs(false);
-    }
-  };
-
-  const flushAllPendingServerSync = async (): Promise<void> => {
-    await Promise.all([
-      flushPendingUserSyncToServer(),
-      flushPendingSealSyncToServer(),
-      flushPendingDocSyncToServer(),
-    ]);
-  };
-
-  // Boot SQLite Server Sync
+  // Boot strictly via server-side HttpOnly session cookie (GET /api/db/auth/me)
   useEffect(() => {
     let cancelled = false;
+    purgeLegacyLocalStorage();
+
+    setOnUnauthorizedHandler(() => {
+      if (!cancelled) {
+        clearAllClientSessionData();
+      }
+    });
 
     const boot = async () => {
-      const ok = await syncFromSqliteServer();
-      if (!cancelled && ok) {
-        const hasPending =
-          getPendingSyncIdsFromState(loadPendingUserSync()).length > 0 ||
-          getPendingSealSyncIds(loadPendingSealSync()).length > 0 ||
-          getPendingDocSyncIds(loadPendingDocSync()).length > 0;
-        if (hasPending) {
-          await flushAllPendingServerSync();
+      const session = await apiGetCurrentSession();
+      if (cancelled) return;
+      if (session.ok) {
+        const normalizedUser = normalizeUserRecord(session.user);
+        if (normalizedUser) {
+          currentUserRef.current = normalizedUser;
+          setCurrentUser(normalizedUser);
+          await syncFromSqliteServer();
+        } else {
+          clearAllClientSessionData();
         }
+      } else {
+        clearAllClientSessionData();
+        setServerLoaded(true);
+      }
+      if (!cancelled) {
+        setAuthChecked(true);
       }
     };
     void boot();
 
-    const handleOnline = () => {
-      if (cancelled) return;
-      void flushAllPendingServerSync();
-    };
-    window.addEventListener('online', handleOnline);
-
     return () => {
       cancelled = true;
-      window.removeEventListener('online', handleOnline);
+      setOnUnauthorizedHandler(null);
     };
   }, []);
 
-  // Re-sync on login
-  useEffect(() => {
-    if (!authenticatedUserId) return;
-    void syncFromSqliteServer();
-  }, [Boolean(authenticatedUserId)]);
-
-  // Keep localStorage caches warm
-  useEffect(() => {
-    try {
-      localStorage.setItem('signcraft_users', JSON.stringify(users));
-    } catch {}
-  }, [users]);
-
-  useEffect(() => {
-    if (authenticatedUserId) {
-      const activeUser = users.find((u) => u.id === authenticatedUserId && u.status !== 'disabled');
-      if (!activeUser) {
-        setAuthenticatedUserId(null);
-        try {
-          localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
-        } catch {}
-      }
-    }
-  }, [users, authenticatedUserId]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('signcraft_seals', JSON.stringify(seals));
-    } catch {}
-  }, [seals]);
-
-  useEffect(() => {
-    try {
-      const compactDocs = documents.map((d) => prepareDocumentForPersistence(d).localStorageDoc);
-      localStorage.setItem('signcraft_docs', JSON.stringify(compactDocs));
-    } catch {}
-  }, [documents]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('signcraft_audit_logs', JSON.stringify(auditLogs));
-    } catch {}
-  }, [auditLogs]);
-
-  // Hydrate rawFileBase64 from IndexedDB / Express folder (/api/files/documents/...)
+  // Hydrate rawFileBase64 from IndexedDB (scoped by companyId) or authenticated Express folder
   const hydrateDocumentBinary = async (docId: string): Promise<string | null> => {
     const existing = documentsRef.current.find((d) => d.id === docId);
     if (existing?.rawFileBase64) return existing.rawFileBase64;
@@ -741,32 +280,24 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!currentUser) return;
     const activeDoc = documents.find((d) => d.id === currentDocId);
     if (
       !activeDoc ||
       activeDoc.rawFileBase64 ||
-      (!activeDoc.hasExternalBinary && !activeDoc.fileUrl && !activeDoc.storedFileName) ||
-      activeDoc.id === 'doc-benyun' ||
-      activeDoc.id === 'doc-1794308633541' ||
-      activeDoc.id === 'doc-001'
+      (!activeDoc.hasExternalBinary && !activeDoc.fileUrl && !activeDoc.storedFileName)
     ) {
       return;
     }
     hydrateDocumentBinary(activeDoc.id).catch(console.error);
-  }, [currentDocId, documents.length]);
-
-  useEffect(() => {
-    if (!authenticatedUserId) {
-      try {
-        localStorage.removeItem('signcraft_current_user_id');
-      } catch {}
-    }
-  }, [authenticatedUserId]);
+  }, [currentUser?.id, currentDocId, documents.length]);
 
   // Audit Log helper
   const addAuditRecord = (record: Omit<AuditRecord, 'id' | 'timestamp'>) => {
+    if (!currentUserRef.current) return;
     const newRecord = stripUndefinedFields({
       ...record,
+      companyId: currentUserRef.current.companyId,
       id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: new Date().toLocaleString(),
     }) as unknown as AuditRecord;
@@ -777,7 +308,7 @@ export default function App() {
     });
   };
 
-  // Authentication Handlers
+  // Authentication Handlers (server-side HttpOnly session cookie only, no offline bypass)
   const handleLogin = async (
     account: string,
     password: string
@@ -787,7 +318,6 @@ export default function App() {
       return { ok: false, message: '请输入登录账号和登录密码' };
     }
 
-    let authedUser: User | null = null;
     try {
       const serverRes = await apiLogin(trimmedAccount, password);
       setIsServerSynced(true);
@@ -795,69 +325,30 @@ export default function App() {
       if (!serverRes.ok) {
         return { ok: false, message: serverRes.message };
       }
-      authedUser = serverRes.user;
+
+      // Clear any previous company caches before hydrating new session
+      clearAllClientSessionData();
+
+      const normalizedUser = normalizeUserRecord(serverRes.user);
+      if (!normalizedUser) {
+        return { ok: false, message: '账号信息解析异常，请重试' };
+      }
+
+      currentUserRef.current = normalizedUser;
+      setCurrentUser(normalizedUser);
+      setActiveTab('workspace');
+      await syncFromSqliteServer();
+
+      return { ok: true };
     } catch {
       setIsServerSynced(false);
-      // Graceful offline fallback only if server cannot be reached
-      const localRes = authenticateUser(usersRef.current, trimmedAccount, password);
-      if (!localRes.ok) {
-        return { ok: false, message: localRes.message };
-      }
-      authedUser = localRes.user;
+      return { ok: false, message: '无法连接认证服务器，请检查网络后重试' };
     }
-
-    const nowIso = new Date().toISOString();
-    const session = createAuthSessionRecord(authedUser, nowIso);
-    try {
-      localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(session));
-    } catch {}
-
-    const updatedUser: User = sanitizeUserForFirestore({ ...authedUser, lastLoginAt: nowIso });
-    commitUsersUpdate((prev) => {
-      const exists = prev.some((u) => u.id === updatedUser.id);
-      return exists
-        ? prev.map((u) => (u.id === updatedUser.id ? updatedUser : u))
-        : [...prev, updatedUser];
-    });
-    setAuthenticatedUserId(updatedUser.id);
-    setActiveTab('workspace');
-
-    addAuditRecord({
-      docId: '',
-      docTitle: '平台身份认证',
-      action: 'user_login',
-      operatorId: updatedUser.id,
-      operatorName: updatedUser.name,
-      details: `账号【${updatedUser.username || updatedUser.name}】通过密码校验登录平台`,
-      ipAddress: '124.64.18.23',
-      deviceInfo: 'Web Console',
-      hash: Math.random().toString(36).slice(2, 14),
-    });
-
-    return { ok: true };
   };
 
   const handleLogout = () => {
-    if (currentUser) {
-      addAuditRecord({
-        docId: '',
-        docTitle: '平台身份认证',
-        action: 'user_logout',
-        operatorId: currentUser.id,
-        operatorName: currentUser.name,
-        details: `账号【${currentUser.username || currentUser.name}】安全退出登录会话`,
-        ipAddress: '124.64.18.23',
-        deviceInfo: 'Web Console',
-        hash: Math.random().toString(36).slice(2, 14),
-      });
-    }
-    try {
-      localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
-      localStorage.removeItem('signcraft_current_user_id');
-    } catch {}
-    setShowChangePasswordModal(false);
-    setAuthenticatedUserId(null);
-    setActiveTab('workspace');
+    void apiLogout();
+    clearAllClientSessionData();
   };
 
   const handleChangeOwnPassword = async (
@@ -871,7 +362,6 @@ export default function App() {
 
     try {
       const serverRes = await apiChangeOwnPassword({
-        userId: currentUser.id,
         currentPassword,
         newPassword,
         confirmPassword,
@@ -881,25 +371,8 @@ export default function App() {
         return serverRes;
       }
     } catch {
-      const validation = validatePasswordChange({
-        user: currentUser,
-        currentPassword,
-        newPassword,
-        confirmPassword,
-      });
-      if (!validation.valid) {
-        return validation;
-      }
-      const updatedUser: User = sanitizeUserForFirestore({
-        ...currentUser,
-        passwordHash: validation.newHash,
-      });
-      commitUsersUpdate((prev) =>
-        prev.map((u) => (u.id === currentUser.id ? updatedUser : u))
-      );
-      markPendingUserUpsert(updatedUser);
-      refreshPendingSyncIds();
       setIsServerSynced(false);
+      return { valid: false, error: '无法连接服务器，请稍后重试' };
     }
 
     addAuditRecord({
@@ -909,7 +382,7 @@ export default function App() {
       operatorId: currentUser.id,
       operatorName: currentUser.name,
       details: `用户【${currentUser.name}】修改了本人登录密码`,
-      ipAddress: '124.64.18.23',
+      ipAddress: '-',
       deviceInfo: 'Web Console',
       hash: Math.random().toString(36).slice(2, 14),
     });
@@ -917,81 +390,72 @@ export default function App() {
     return { valid: true };
   };
 
-  // User Actions
-  const handleAddUser = (newUserData: Omit<User, 'id' | 'createdAt'>) => {
-    if (!currentUser || currentUser.role !== 'admin') return;
-    const newUser: User = sanitizeUserForFirestore({
-      ...newUserData,
-      status: newUserData.status || 'active',
-      id: `user-${Date.now()}`,
-      createdAt: new Date().toISOString().slice(0, 10),
-    });
-    commitUsersUpdate((prev) => [...prev, newUser]);
+  // User Actions (within current company)
+  const handleAddUser = async (
+    newUserData: Omit<User, 'id' | 'createdAt'> & { password?: string }
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      return { ok: false, error: '仅管理员可创建用户' };
+    }
+    const newUser: User & { password?: string } = {
+      ...sanitizeUserForFirestore({
+        ...newUserData,
+        companyId: currentUser.companyId,
+        isPlatformAdmin: false,
+        status: newUserData.status || 'active',
+        id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: new Date().toISOString().slice(0, 10),
+      }),
+      password: newUserData.password,
+    };
 
-    void apiUpsertUser(newUser)
-      .then((saved) => {
-        setIsServerSynced(true);
-        clearPendingUserUpsert(saved.id);
-        refreshPendingSyncIds();
-        commitUsersUpdate((prev) => prev.map((u) => (u.id === saved.id ? saved : u)));
-      })
-      .catch((err) => {
-        console.error('Failed saving user to SQLite:', err);
-        setIsServerSynced(false);
-        markPendingUserUpsert(newUser);
-        refreshPendingSyncIds();
+    try {
+      const saved = await apiUpsertUser(newUser);
+      setIsServerSynced(true);
+      setUsers((prev) => [...prev, saved]);
+      addAuditRecord({
+        docId: '',
+        docTitle: '系统用户管理',
+        action: 'authorize_user',
+        operatorId: currentUser.id,
+        operatorName: currentUser.name,
+        details: `创建了新用户【${saved.name}】(账号: ${saved.username || saved.name} · ${saved.department}) 并配置印章权限`,
+        ipAddress: '-',
+        deviceInfo: 'Web Console',
+        hash: Math.random().toString(36).slice(2, 14),
       });
-
-    addAuditRecord({
-      docId: '',
-      docTitle: '系统用户管理',
-      action: 'authorize_user',
-      operatorId: currentUser.id,
-      operatorName: currentUser.name,
-      details: `创建了新用户【${newUser.name}】(账号: ${newUser.username || newUser.name} · ${newUser.department}) 并配置印章权限`,
-      ipAddress: '124.64.18.23',
-      deviceInfo: 'Web Console',
-      hash: Math.random().toString(36).slice(2, 14),
-    });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message || '创建用户失败' };
+    }
   };
 
   const handleResetUserPassword = (userId: string, newPassword: string) => {
     if (!currentUser || currentUser.role !== 'admin') return;
     const targetUser = usersRef.current.find((u) => u.id === userId);
     if (!targetUser) return;
-    const nextHash = hashPassword(newPassword);
-    const updatedUser: User = sanitizeUserForFirestore({ ...targetUser, passwordHash: nextHash });
-
-    commitUsersUpdate((prev) =>
-      prev.map((u) => (u.id === userId ? { ...u, lastLoginAt: u.lastLoginAt } : u))
-    );
 
     void apiResetUserPassword(userId, newPassword)
       .then((res) => {
-        setIsServerSynced(true);
         if (res.ok) {
-          clearPendingUserUpsert(userId);
-          refreshPendingSyncIds();
+          setIsServerSynced(true);
+          addAuditRecord({
+            docId: '',
+            docTitle: '账号密码安全',
+            action: 'change_password',
+            operatorId: currentUser.id,
+            operatorName: currentUser.name,
+            details: `管理员【${currentUser.name}】重置了账号【${targetUser.username || targetUser.name}】的登录密码`,
+            ipAddress: '-',
+            deviceInfo: 'Web Admin',
+            hash: Math.random().toString(36).slice(2, 14),
+          });
         }
       })
       .catch((err) => {
         console.error('Failed resetting user password in SQLite:', err);
         setIsServerSynced(false);
-        markPendingUserUpsert(updatedUser);
-        refreshPendingSyncIds();
       });
-
-    addAuditRecord({
-      docId: '',
-      docTitle: '账号密码安全',
-      action: 'change_password',
-      operatorId: currentUser.id,
-      operatorName: currentUser.name,
-      details: `管理员【${currentUser.name}】重置了账号【${targetUser.username || targetUser.name}】的登录密码`,
-      ipAddress: '124.64.18.23',
-      deviceInfo: 'Web Admin',
-      hash: Math.random().toString(36).slice(2, 14),
-    });
   };
 
   const handleToggleUserStatus = (userId: string) => {
@@ -1001,19 +465,16 @@ export default function App() {
     const nextStatus = targetUser.status === 'disabled' ? 'active' : 'disabled';
     const updatedUser: User = sanitizeUserForFirestore({ ...targetUser, status: nextStatus });
 
-    commitUsersUpdate((prev) => prev.map((u) => (u.id === userId ? updatedUser : u)));
+    setUsers((prev) => prev.map((u) => (u.id === userId ? updatedUser : u)));
 
     void apiUpsertUser(updatedUser)
       .then((saved) => {
         setIsServerSynced(true);
-        clearPendingUserUpsert(saved.id);
-        refreshPendingSyncIds();
+        setUsers((prev) => prev.map((u) => (u.id === saved.id ? saved : u)));
       })
       .catch((err) => {
         console.error('Failed toggling user status in SQLite:', err);
-        setIsServerSynced(false);
-        markPendingUserUpsert(updatedUser);
-        refreshPendingSyncIds();
+        void syncFromSqliteServer();
       });
 
     addAuditRecord({
@@ -1023,7 +484,7 @@ export default function App() {
       operatorId: currentUser.id,
       operatorName: currentUser.name,
       details: `${nextStatus === 'disabled' ? '停用' : '启用'}了用户【${targetUser.name}】的平台登录权限`,
-      ipAddress: '124.64.18.23',
+      ipAddress: '-',
       deviceInfo: 'Web Admin',
       hash: Math.random().toString(36).slice(2, 14),
     });
@@ -1032,26 +493,20 @@ export default function App() {
   const handleUpdateUserPermissions = (userId: string, sealIds: string[]) => {
     if (!currentUser || currentUser.role !== 'admin') return;
     const targetUser = usersRef.current.find((u) => u.id === userId);
-    const updatedUser = targetUser
-      ? sanitizeUserForFirestore({ ...targetUser, authorizedSealIds: sealIds })
-      : null;
-    commitUsersUpdate((prev) =>
-      prev.map((u) => (u.id === userId ? { ...u, authorizedSealIds: sealIds } : u))
-    );
-    if (updatedUser) {
-      void apiUpsertUser(updatedUser)
-        .then(() => {
-          setIsServerSynced(true);
-          clearPendingUserUpsert(userId);
-          refreshPendingSyncIds();
-        })
-        .catch((err) => {
-          console.error('Failed updating user permissions in SQLite:', err);
-          setIsServerSynced(false);
-          markPendingUserUpsert(updatedUser);
-          refreshPendingSyncIds();
-        });
-    }
+    if (!targetUser) return;
+    const updatedUser = sanitizeUserForFirestore({ ...targetUser, authorizedSealIds: sealIds });
+
+    setUsers((prev) => prev.map((u) => (u.id === userId ? updatedUser : u)));
+
+    void apiUpsertUser(updatedUser)
+      .then((saved) => {
+        setIsServerSynced(true);
+        setUsers((prev) => prev.map((u) => (u.id === saved.id ? saved : u)));
+      })
+      .catch((err) => {
+        console.error('Failed updating user permissions in SQLite:', err);
+        void syncFromSqliteServer();
+      });
 
     addAuditRecord({
       docId: '',
@@ -1059,8 +514,8 @@ export default function App() {
       action: 'authorize_user',
       operatorId: currentUser.id,
       operatorName: currentUser.name,
-      details: `更新了用户【${targetUser?.name || userId}】的可用印章权限列表 (${sealIds.length} 枚印章)`,
-      ipAddress: '124.64.18.23',
+      details: `更新了用户【${targetUser.name}】的可用印章权限列表 (${sealIds.length} 枚印章)`,
+      ipAddress: '-',
       deviceInfo: 'Web Console',
       hash: Math.random().toString(36).slice(2, 14),
     });
@@ -1068,39 +523,35 @@ export default function App() {
 
   const handleDeleteUser = (userId: string) => {
     if (!currentUser || currentUser.role !== 'admin' || userId === currentUser.id) return;
-    commitUsersUpdate((prev) => prev.filter((u) => u.id !== userId));
+    setUsers((prev) => prev.filter((u) => u.id !== userId));
     void apiDeleteUser(userId)
       .then(() => {
         setIsServerSynced(true);
-        clearPendingUserDelete(userId);
-        refreshPendingSyncIds();
       })
       .catch((err) => {
         console.error('Failed deleting user in SQLite:', err);
-        setIsServerSynced(false);
-        markPendingUserDelete(userId);
-        refreshPendingSyncIds();
+        void syncFromSqliteServer();
       });
   };
 
-  // Seal Actions (images persisted to uploads/seals folder, metadata in SQLite)
+  // Seal Actions (within current company, admin only)
   const handleAddSeal = (newSealData: Omit<Seal, 'id' | 'createdAt' | 'usageCount'>) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
     const newSeal: Seal = {
       ...newSealData,
-      id: `seal-${Date.now()}`,
+      companyId: currentUser.companyId,
+      id: `seal-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       createdAt: new Date().toISOString().slice(0, 10),
       usageCount: 0,
     };
-    commitSealsUpdate((prev) => [newSeal, ...prev]);
+    setSeals((prev) => [newSeal, ...prev]);
 
     void apiUpsertSeal(newSeal)
       .then((savedSeal) => {
         setIsServerSynced(true);
-        clearPendingSealUpsert(savedSeal.id);
-        refreshPendingSealSyncIds();
-        commitSealsUpdate((prev) => {
+        setSeals((prev) => {
           const next = prev.map((s) => (s.id === savedSeal.id ? savedSeal : s));
-          commitDocumentsUpdate((docPrev) =>
+          setDocuments((docPrev) =>
             docPrev.map((docItem) => ({
               ...docItem,
               stamps: rehydrateStampsWithSeals(docItem.stamps || [], next),
@@ -1111,19 +562,21 @@ export default function App() {
       })
       .catch((err) => {
         console.error('Failed saving seal to server folder/SQLite:', err);
-        setIsServerSynced(false);
-        markPendingSealUpsert(newSeal);
-        refreshPendingSealSyncIds();
+        void syncFromSqliteServer();
       });
 
     if (newSeal.authorizedUserIds && newSeal.authorizedUserIds.length > 0) {
       const usersToPatch = usersRef.current
-        .filter((u) => newSeal.authorizedUserIds.includes(u.id) && !u.authorizedSealIds.includes(newSeal.id))
+        .filter(
+          (u) =>
+            newSeal.authorizedUserIds.includes(u.id) &&
+            !u.authorizedSealIds.includes(newSeal.id)
+        )
         .map((u) => ({ ...u, authorizedSealIds: [...u.authorizedSealIds, newSeal.id] }));
 
       if (usersToPatch.length > 0) {
         const patchMap = new Map(usersToPatch.map((u) => [u.id, u.authorizedSealIds]));
-        commitUsersUpdate((prev) =>
+        setUsers((prev) =>
           prev.map((u) => {
             const nextIds = patchMap.get(u.id);
             return nextIds ? { ...u, authorizedSealIds: nextIds } : u;
@@ -1131,15 +584,7 @@ export default function App() {
         );
         usersToPatch.forEach((u) => {
           const safeUser = sanitizeUserForFirestore(u);
-          void apiUpsertUser(safeUser)
-            .then(() => {
-              clearPendingUserUpsert(safeUser.id);
-              refreshPendingSyncIds();
-            })
-            .catch(() => {
-              markPendingUserUpsert(safeUser);
-              refreshPendingSyncIds();
-            });
+          void apiUpsertUser(safeUser).catch(() => undefined);
         });
       }
     }
@@ -1148,27 +593,26 @@ export default function App() {
       docId: '',
       docTitle: '电子印章库',
       action: 'upload_seal',
-      operatorId: currentUser?.id || '',
-      operatorName: currentUser?.name || '',
+      operatorId: currentUser.id,
+      operatorName: currentUser.name,
       sealName: newSeal.name,
       details: `由管理员添加了新电子印章【${newSeal.name}】(备案号: ${newSeal.securityCode}) 并授权了 ${newSeal.authorizedUserIds.length} 位用户`,
-      ipAddress: '124.64.18.23',
+      ipAddress: '-',
       deviceInfo: 'Web Admin',
       hash: Math.random().toString(36).slice(2, 14),
     });
   };
 
   const handleUpdateSeal = (rawUpdatedSeal: Seal) => {
-    commitSealsUpdate((prev) => prev.map((s) => (s.id === rawUpdatedSeal.id ? rawUpdatedSeal : s)));
+    if (!currentUser || currentUser.role !== 'admin') return;
+    setSeals((prev) => prev.map((s) => (s.id === rawUpdatedSeal.id ? rawUpdatedSeal : s)));
 
     void apiUpsertSeal(rawUpdatedSeal)
       .then((savedSeal) => {
         setIsServerSynced(true);
-        clearPendingSealUpsert(savedSeal.id);
-        refreshPendingSealSyncIds();
-        commitSealsUpdate((prev) => {
+        setSeals((prev) => {
           const next = prev.map((s) => (s.id === savedSeal.id ? savedSeal : s));
-          commitDocumentsUpdate((docPrev) =>
+          setDocuments((docPrev) =>
             docPrev.map((docItem) => ({
               ...docItem,
               stamps: rehydrateStampsWithSeals(docItem.stamps || [], next),
@@ -1179,29 +623,24 @@ export default function App() {
       })
       .catch((err) => {
         console.error('Failed updating seal in SQLite:', err);
-        setIsServerSynced(false);
-        markPendingSealUpsert(rawUpdatedSeal);
-        refreshPendingSealSyncIds();
+        void syncFromSqliteServer();
       });
   };
 
   const handleDeleteSeal = (sealId: string) => {
-    commitSealsUpdate((prev) => prev.filter((s) => s.id !== sealId));
+    if (!currentUser || currentUser.role !== 'admin') return;
+    setSeals((prev) => prev.filter((s) => s.id !== sealId));
     void apiDeleteSeal(sealId)
       .then(() => {
         setIsServerSynced(true);
-        clearPendingSealDelete(sealId);
-        refreshPendingSealSyncIds();
       })
       .catch((err) => {
         console.error('Failed deleting seal in SQLite:', err);
-        setIsServerSynced(false);
-        markPendingSealDelete(sealId);
-        refreshPendingSealSyncIds();
+        void syncFromSqliteServer();
       });
   };
 
-  // Document Actions (binaries persisted to uploads/documents folder, metadata in SQLite)
+  // Document Actions (within current company)
   const handleUpdateDocumentStamps = (
     docId: string,
     stamps: PlacedStamp[],
@@ -1221,9 +660,8 @@ export default function App() {
       updatedAt: nextUpdatedAt,
     };
 
-    commitDocumentsUpdate((prev) => prev.map((d) => (d.id === docId ? updatedDoc : d)));
-    markPendingDocDirtyStamps(docId, stamps, status, auditHash, nextUpdatedAt);
-    refreshPendingDocSyncIds();
+    documentsRef.current = documentsRef.current.map((d) => (d.id === docId ? updatedDoc : d));
+    setDocuments(documentsRef.current);
 
     const flushStampPatch = () => {
       stampSyncTimersRef.current.delete(docId);
@@ -1235,16 +673,24 @@ export default function App() {
         latest.status,
         latest.auditHash || ''
       )
-        .then((savedDoc) => {
+        .then(({ document: savedDoc, seals: serverSeals }) => {
           setIsServerSynced(true);
-          clearPendingDocDirtyStamps(docId);
-          refreshPendingDocSyncIds();
-          commitDocumentsUpdate((prev) =>
+          const nextSeals =
+            Array.isArray(serverSeals) && serverSeals.length > 0
+              ? serverSeals
+                  .map((s) => normalizeSealRecord(s))
+                  .filter((s): s is Seal => s !== null)
+              : sealsRef.current;
+          if (Array.isArray(serverSeals) && serverSeals.length > 0) {
+            sealsRef.current = nextSeals;
+            setSeals(nextSeals);
+          }
+          setDocuments((prev) =>
             prev.map((d) =>
               d.id === docId
                 ? {
                     ...d,
-                    stamps: rehydrateStampsWithSeals(savedDoc.stamps || d.stamps, sealsRef.current),
+                    stamps: rehydrateStampsWithSeals(savedDoc.stamps || d.stamps, nextSeals),
                     status: savedDoc.status,
                     auditHash: savedDoc.auditHash,
                     updatedAt: savedDoc.updatedAt,
@@ -1270,62 +716,30 @@ export default function App() {
       const timerId = window.setTimeout(flushStampPatch, 600);
       stampSyncTimersRef.current.set(docId, timerId);
     }
-
-    // Increment seal usageCount once on finalization
-    if (status === 'signed' && !wasSigned && stamps.length > 0) {
-      const uniqueUsedSealIds = Array.from(new Set(stamps.map((s) => s.sealId)));
-      const updatedSealsToSync: Seal[] = [];
-      commitSealsUpdate((prev) =>
-        prev.map((seal) => {
-          if (uniqueUsedSealIds.includes(seal.id)) {
-            const nextSeal: Seal = {
-              ...seal,
-              usageCount: (seal.usageCount || 0) + 1,
-            };
-            updatedSealsToSync.push(nextSeal);
-            return nextSeal;
-          }
-          return seal;
-        })
-      );
-      updatedSealsToSync.forEach((s) => {
-        void apiUpsertSeal(s)
-          .then(() => {
-            clearPendingSealUpsert(s.id);
-            refreshPendingSealSyncIds();
-          })
-          .catch(() => {
-            markPendingSealUpsert(s);
-            refreshPendingSealSyncIds();
-          });
-      });
-    }
   };
 
   const handleCreateDocument = (
     newDocData: Omit<DocumentItem, 'id' | 'createdAt' | 'updatedAt' | 'stamps'>
   ) => {
+    if (!currentUser || currentUser.role === 'auditor') return;
     const newDoc: DocumentItem = {
       ...newDocData,
-      id: `doc-${Date.now()}`,
+      companyId: currentUser.companyId,
+      id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       createdAt: new Date().toISOString().slice(0, 10),
       updatedAt: new Date().toISOString().slice(0, 10),
       stamps: [],
     };
-    pendingUploadIdsRef.current.add(newDoc.id);
     currentDocIdRef.current = newDoc.id;
 
-    commitDocumentsUpdate((prev) => [newDoc, ...prev]);
+    setDocuments((prev) => [newDoc, ...prev]);
     setCurrentDocId(newDoc.id);
     setActiveTab('workspace');
 
     void apiSaveDocument(newDoc)
       .then((savedDoc) => {
-        pendingUploadIdsRef.current.delete(newDoc.id);
         setIsServerSynced(true);
-        clearPendingDocUpsert(newDoc.id);
-        refreshPendingDocSyncIds();
-        commitDocumentsUpdate((prev) =>
+        setDocuments((prev) =>
           prev.map((d) =>
             d.id === savedDoc.id
               ? {
@@ -1337,53 +751,46 @@ export default function App() {
         );
       })
       .catch((err) => {
-        pendingUploadIdsRef.current.delete(newDoc.id);
         console.error('Failed persisting created document to server folder/SQLite:', err);
         setIsServerSynced(false);
-        markPendingDocUpsert(newDoc.id);
-        refreshPendingDocSyncIds();
       });
 
     addAuditRecord({
       docId: newDoc.id,
       docTitle: newDoc.title,
       action: 'create',
-      operatorId: currentUser?.id || '',
-      operatorName: currentUser?.name || '',
+      operatorId: currentUser.id,
+      operatorName: currentUser.name,
       details: `创建了待签约文件【${newDoc.title}】`,
-      ipAddress: '124.64.18.23',
+      ipAddress: '-',
       deviceInfo: 'Web Console',
       hash: Math.random().toString(36).slice(2, 14),
     });
   };
 
   const handleDeleteDocument = (docId: string) => {
-    deletingDocIdsRef.current.add(docId);
-    pendingUploadIdsRef.current.delete(docId);
+    if (!currentUser || currentUser.role === 'auditor') return;
     const existingTimer = stampSyncTimersRef.current.get(docId);
     if (existingTimer) {
       window.clearTimeout(existingTimer);
       stampSyncTimersRef.current.delete(docId);
     }
 
-    commitDocumentsUpdate((prev) => prev.filter((d) => d.id !== docId));
+    const nextDocs = documentsRef.current.filter((d) => d.id !== docId);
+    documentsRef.current = nextDocs;
+    setDocuments(nextDocs);
 
-    void apiDeleteDocument(docId)
+    void apiDeleteDocument(docId, currentUser.companyId)
       .then(() => {
         setIsServerSynced(true);
-        clearPendingDocDelete(docId);
-        deletingDocIdsRef.current.delete(docId);
-        refreshPendingDocSyncIds();
       })
       .catch((err) => {
         console.error('Failed deleting document from server/SQLite:', err);
-        setIsServerSynced(false);
-        markPendingDocDelete(docId);
-        refreshPendingDocSyncIds();
+        void syncFromSqliteServer();
       });
 
-    if (currentDocId === docId && documentsRef.current.length > 0) {
-      setCurrentDocId(documentsRef.current[0].id);
+    if (currentDocId === docId) {
+      setCurrentDocId(nextDocs[0]?.id || '');
     }
   };
 
@@ -1394,6 +801,17 @@ export default function App() {
   };
 
   const pendingDocsCount = documents.filter((d) => d.status === 'pending').length;
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <div className="flex items-center gap-2.5 text-sm text-slate-600 bg-white px-5 py-3.5 rounded-2xl border border-slate-200 shadow-xs">
+          <div className="w-4 h-4 border-2 border-red-600 border-t-transparent rounded-full animate-spin" />
+          <span>正在校验登录会话...</span>
+        </div>
+      </div>
+    );
+  }
 
   // Enforce mandatory password login before rendering platform workspace
   if (!currentUser) {
@@ -1416,9 +834,11 @@ export default function App() {
         isMobilePreview={isMobilePreview}
         onToggleMobilePreview={() => setIsMobilePreview(!isMobilePreview)}
         isCloudSynced={isServerSynced}
-        pendingSyncCount={pendingSyncUserIds.length + pendingSyncSealIds.length + pendingSyncDocIds.length}
-        isSyncingCloud={isSyncingUsers || isSyncingSeals || isSyncingDocs}
-        onRetryAllCloudSync={flushAllPendingServerSync}
+        pendingSyncCount={0}
+        isSyncingCloud={false}
+        onRetryAllCloudSync={async () => {
+          await syncFromSqliteServer();
+        }}
         onLogout={handleLogout}
         onOpenChangePassword={() => setShowChangePasswordModal(true)}
       />
@@ -1436,7 +856,7 @@ export default function App() {
           {activeTab === 'workspace' && (
             <ErrorBoundary
               scopeLabel="盖章工作台"
-              resetKeys={[activeTab, currentDocId]}
+              resetKeys={[activeTab, currentDocId, currentUser.id]}
               onResetToSafe={() => setActiveTab('documents')}
               safeActionLabel="前往合同文档列表"
             >
@@ -1464,9 +884,11 @@ export default function App() {
                     ? '印章库管理'
                     : activeTab === 'users'
                       ? '用户与授权管理'
-                      : '存证审计日志'
+                      : activeTab === 'companies'
+                        ? '公司租户管理'
+                        : '存证审计日志'
               }
-              resetKeys={[activeTab]}
+              resetKeys={[activeTab, currentUser.id]}
               onResetToSafe={() => setActiveTab('workspace')}
               safeActionLabel="返回盖章工作台"
             >
@@ -1486,9 +908,11 @@ export default function App() {
                     onCreateDocument={handleCreateDocument}
                     onDeleteDocument={handleDeleteDocument}
                     isCloudSynced={isServerSynced}
-                    pendingSyncDocIds={pendingSyncDocIds}
-                    onRetryCloudSync={flushPendingDocSyncToServer}
-                    isSyncingCloud={isSyncingDocs}
+                    pendingSyncDocIds={[]}
+                    onRetryCloudSync={async () => {
+                      await syncFromSqliteServer();
+                    }}
+                    isSyncingCloud={false}
                   />
                 )}
 
@@ -1501,9 +925,11 @@ export default function App() {
                     onUpdateSeal={handleUpdateSeal}
                     onDeleteSeal={handleDeleteSeal}
                     isCloudSynced={isServerSynced}
-                    pendingSyncSealIds={pendingSyncSealIds}
-                    onRetryCloudSync={flushPendingSealSyncToServer}
-                    isSyncingCloud={isSyncingSeals}
+                    pendingSyncSealIds={[]}
+                    onRetryCloudSync={async () => {
+                      await syncFromSqliteServer();
+                    }}
+                    isSyncingCloud={false}
                   />
                 )}
 
@@ -1519,13 +945,19 @@ export default function App() {
                     onResetUserPassword={handleResetUserPassword}
                     onToggleUserStatus={handleToggleUserStatus}
                     isCloudSynced={isServerSynced}
-                    pendingSyncUserIds={pendingSyncUserIds}
-                    onRetryCloudSync={flushPendingUserSyncToServer}
-                    isSyncingCloud={isSyncingUsers}
+                    pendingSyncUserIds={[]}
+                    onRetryCloudSync={async () => {
+                      await syncFromSqliteServer();
+                    }}
+                    isSyncingCloud={false}
                   />
                 )}
 
                 {activeTab === 'audit' && <AuditLogView logs={auditLogs} />}
+
+                {activeTab === 'companies' && currentUser.isPlatformAdmin && (
+                  <CompanyManagementView currentUser={currentUser} />
+                )}
               </Suspense>
             </ErrorBoundary>
           )}
@@ -1538,6 +970,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         pendingCount={pendingDocsCount}
         forceVisible={isMobilePreview}
+        isPlatformAdmin={Boolean(currentUser.isPlatformAdmin)}
       />
 
       {/* Change Password Modal */}

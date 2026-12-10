@@ -7,7 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   resolveSafeFileInFolder,
   SignCraftSqliteStore,
+  StoreAccessError,
 } from '../server/sqliteStore.ts';
+import { DEFAULT_COMPANY_ID, DEFAULT_COMPANY_NAME, hashPassword } from './authCore.ts';
 import type { PlacedStamp } from '../types/index.ts';
 
 function makeTempDataDir(): string {
@@ -22,6 +24,9 @@ test('SQLite store seeds initial admin 黄微/abc123 cleanly without mock busine
     assert.equal(authOk.ok, true);
     if (authOk.ok) {
       assert.equal(authOk.user.role, 'admin');
+      assert.equal(authOk.user.companyId, DEFAULT_COMPANY_ID);
+      assert.equal(authOk.user.companyName, DEFAULT_COMPANY_NAME);
+      assert.equal(authOk.user.isPlatformAdmin, true);
       assert.equal('passwordHash' in authOk.user, false);
     }
 
@@ -222,9 +227,343 @@ test('SQLite data persists across store reopen and rejects path traversal filena
     assert.equal(authRes.ok, true);
     if (authRes.ok) {
       assert.equal(authRes.user.name, '张三');
+      assert.equal(authRes.user.companyId, DEFAULT_COMPANY_ID);
+      assert.equal(authRes.user.isPlatformAdmin, false);
     }
   } finally {
     store2.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Idempotent migration preserves all legacy pre-multi-company records & files under 广州奔云人工智能科技有限公司', () => {
+  const dataDir = makeTempDataDir();
+  const docsDir = path.join(dataDir, 'documents');
+  const sealsDir = path.join(dataDir, 'seals');
+  fs.mkdirSync(docsDir, { recursive: true });
+  fs.mkdirSync(sealsDir, { recursive: true });
+  fs.writeFileSync(path.join(docsDir, 'legacy-doc-1.pdf'), Buffer.from('%PDF-1.4\nlegacy\n'));
+  fs.writeFileSync(path.join(sealsDir, 'legacy-seal-1.png'), Buffer.from([137, 80, 78, 71]));
+
+  // Create legacy SQLite tables WITHOUT company_id / is_platform_admin / companies / sessions
+  const dbPath = path.join(dataDir, 'signcraft.db');
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      department TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      avatar TEXT NOT NULL DEFAULT '👤',
+      authorized_seal_ids TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      last_login_at TEXT
+    );
+    CREATE TABLE seals (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL,
+      image_file TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL,
+      security_code TEXT NOT NULL DEFAULT '',
+      owner_org TEXT NOT NULL DEFAULT '',
+      is_transparent INTEGER NOT NULL DEFAULT 1,
+      default_width INTEGER NOT NULL DEFAULT 150,
+      default_height INTEGER NOT NULL DEFAULT 150,
+      authorized_user_ids TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      usage_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active'
+    );
+    CREATE TABLE documents (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      file_name TEXT NOT NULL DEFAULT '',
+      file_type TEXT NOT NULL DEFAULT 'docx',
+      doc_number TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT '业务合同',
+      stored_file TEXT NOT NULL DEFAULT '',
+      file_url TEXT NOT NULL DEFAULT '',
+      file_size INTEGER NOT NULL DEFAULT 0,
+      content_html TEXT NOT NULL DEFAULT '',
+      page_count INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'pending',
+      stamps_json TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      audit_hash TEXT
+    );
+    CREATE TABLE audit_records (
+      id TEXT PRIMARY KEY,
+      timestamp TEXT NOT NULL,
+      doc_id TEXT NOT NULL,
+      doc_title TEXT NOT NULL,
+      action TEXT NOT NULL,
+      operator_id TEXT NOT NULL,
+      operator_name TEXT NOT NULL,
+      seal_name TEXT,
+      details TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT '127.0.0.1',
+      device_info TEXT NOT NULL DEFAULT '',
+      hash TEXT NOT NULL DEFAULT '',
+      created_seq INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+
+  legacyDb
+    .prepare(
+      `INSERT INTO users (id, username, password_hash, status, name, role, created_at)
+       VALUES (?, ?, ?, 'active', ?, ?, '2026-01-01')`
+    )
+    .run('user-admin', '黄微', hashPassword('custom-pass-99'), '黄微', 'admin');
+  legacyDb
+    .prepare(
+      `INSERT INTO users (id, username, password_hash, status, name, role, created_at)
+       VALUES (?, ?, ?, 'active', ?, ?, '2026-01-02')`
+    )
+    .run('user-legacy-2', 'lisi', hashPassword('pass123'), '李四', 'signer');
+  legacyDb
+    .prepare(
+      `INSERT INTO seals (id, name, type, image_file, image_url, created_at)
+       VALUES ('legacy-seal-1', '奔云公章', 'company', 'legacy-seal-1.png', '/api/files/seals/legacy-seal-1.png', '2026-01-02')`
+    )
+    .run();
+  legacyDb
+    .prepare(
+      `INSERT INTO documents (id, title, file_name, file_type, stored_file, file_url, created_at, updated_at)
+       VALUES ('legacy-doc-1', '历史合同.pdf', '历史合同.pdf', 'pdf', 'legacy-doc-1.pdf', '/api/files/documents/legacy-doc-1.pdf', '2026-01-03', '2026-01-03')`
+    )
+    .run();
+  legacyDb
+    .prepare(
+      `INSERT INTO audit_records (id, timestamp, doc_id, doc_title, action, operator_id, operator_name, details, created_seq)
+       VALUES ('legacy-audit-1', '2026-01-03 10:00:00', 'legacy-doc-1', '历史合同.pdf', 'upload', 'user-admin', '黄微', '历史上传', 1)`
+    )
+    .run();
+  legacyDb.close();
+
+  // First open triggers migration
+  const migrated1 = new SignCraftSqliteStore({ dataDir });
+  try {
+    const companies = migrated1.listCompaniesWithAdmins();
+    assert.equal(companies.length, 1);
+    assert.equal(companies[0].id, DEFAULT_COMPANY_ID);
+    assert.equal(companies[0].name, DEFAULT_COMPANY_NAME);
+
+    // Existing admin password preserved and ONLY user-admin is platform admin
+    const adminAuth = migrated1.authenticate('黄微', 'custom-pass-99');
+    assert.equal(adminAuth.ok, true);
+    if (adminAuth.ok) {
+      assert.equal(adminAuth.user.isPlatformAdmin, true);
+      assert.equal(adminAuth.user.companyId, DEFAULT_COMPANY_ID);
+    }
+
+    const legacyUsers = migrated1.listUsers(DEFAULT_COMPANY_ID);
+    assert.equal(legacyUsers.length, 2);
+    const lisi = legacyUsers.find((u) => u.id === 'user-legacy-2');
+    assert.ok(lisi);
+    assert.equal(lisi.isPlatformAdmin, false);
+    assert.equal(lisi.companyId, DEFAULT_COMPANY_ID);
+
+    assert.equal(migrated1.listSeals(DEFAULT_COMPANY_ID).length, 1);
+    assert.equal(migrated1.listDocuments(DEFAULT_COMPANY_ID).length, 1);
+    assert.equal(migrated1.listAuditRecords(100, DEFAULT_COMPANY_ID).length, 1);
+    assert.equal(migrated1.canCompanyAccessFile('documents', 'legacy-doc-1.pdf', DEFAULT_COMPANY_ID), true);
+    assert.equal(migrated1.canCompanyAccessFile('seals', 'legacy-seal-1.png', DEFAULT_COMPANY_ID), true);
+  } finally {
+    migrated1.close();
+  }
+
+  // Second open confirms full idempotency
+  const migrated2 = new SignCraftSqliteStore({ dataDir });
+  try {
+    assert.equal(migrated2.listCompaniesWithAdmins().length, 1);
+    assert.equal(migrated2.listUsers(DEFAULT_COMPANY_ID).length, 2);
+    assert.equal(migrated2.listSeals(DEFAULT_COMPANY_ID).length, 1);
+    assert.equal(migrated2.listDocuments(DEFAULT_COMPANY_ID).length, 1);
+    assert.equal(migrated2.listAuditRecords(100, DEFAULT_COMPANY_ID).length, 1);
+  } finally {
+    migrated2.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-company isolation: tenants cannot read each other data/files, usernames are globally unique, disabling company invalidates sessions', () => {
+  const dataDir = makeTempDataDir();
+  const store = new SignCraftSqliteStore({ dataDir });
+  const pngDataUrl = `data:image/png;base64,${Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]).toString('base64')}`;
+  const pdfBase64 = Buffer.from('%PDF-1.4\n%Tenant isolation test\n').toString('base64');
+
+  try {
+    // Platform admin creates Company B and its first admin
+    const compBRes = store.createCompany('朋友科技有限公司');
+    if (!compBRes.ok) {
+      assert.fail(compBRes.error);
+    }
+    const compB = compBRes.company;
+    assert.equal(compB.status, 'active');
+
+    const bAdminRes = store.createCompanyAdmin(compB.id, {
+      username: 'friend_admin',
+      password: 'Password123',
+      name: '王总',
+    });
+    if (!bAdminRes.ok) {
+      assert.fail(bAdminRes.error);
+    }
+    const bAdmin = bAdminRes.user;
+    assert.equal(bAdmin.companyId, compB.id);
+    assert.equal(bAdmin.role, 'admin');
+    assert.equal(bAdmin.isPlatformAdmin, false);
+
+    // Globally unique username across companies
+    assert.throws(
+      () =>
+        store.upsertUser(
+          {
+            id: 'user-dup-1',
+            username: '黄微',
+            password: 'Password123',
+            status: 'active',
+            name: '重名用户',
+            role: 'signer',
+            title: '',
+            department: '',
+            email: '',
+            phone: '',
+            avatar: '👤',
+            authorizedSealIds: [],
+            createdAt: '2026-11-20',
+          },
+          compB.id
+        ),
+      (err: unknown) => err instanceof StoreAccessError && err.code === 'CONFLICT'
+    );
+
+    // Company A & Company B create their own seals, documents, and audit logs
+    const sealA = store.upsertSeal(
+      {
+        id: 'seal-comp-a',
+        name: '奔云合同章',
+        type: 'contract',
+        imageUrl: pngDataUrl,
+        securityCode: 'A001',
+        ownerOrg: DEFAULT_COMPANY_NAME,
+        isTransparent: true,
+        defaultWidth: 160,
+        defaultHeight: 160,
+        authorizedUserIds: ['user-admin'],
+        createdBy: 'user-admin',
+        createdAt: '2026-11-20',
+        usageCount: 0,
+        status: 'active',
+      },
+      DEFAULT_COMPANY_ID
+    );
+    const sealB = store.upsertSeal(
+      {
+        id: 'seal-comp-b',
+        name: '朋友科技公章',
+        type: 'company',
+        imageUrl: pngDataUrl,
+        securityCode: 'B001',
+        ownerOrg: compB.name,
+        isTransparent: true,
+        defaultWidth: 160,
+        defaultHeight: 160,
+        authorizedUserIds: [bAdmin.id],
+        createdBy: bAdmin.id,
+        createdAt: '2026-11-20',
+        usageCount: 0,
+        status: 'active',
+      },
+      compB.id
+    );
+
+    const docA = store.upsertDocument(
+      {
+        id: 'doc-comp-a',
+        title: '奔云机密合同.pdf',
+        fileName: '奔云机密合同.pdf',
+        fileType: 'pdf',
+        docNumber: 'A-1',
+        category: '商务合同',
+        rawFileBase64: pdfBase64,
+        content: '',
+        pageCount: 1,
+        status: 'pending',
+        stamps: [],
+        createdBy: 'user-admin',
+        createdAt: '2026-11-20',
+        updatedAt: '2026-11-20',
+      },
+      DEFAULT_COMPANY_ID
+    );
+    const docB = store.upsertDocument(
+      {
+        id: 'doc-comp-b',
+        title: '朋友机密合同.pdf',
+        fileName: '朋友机密合同.pdf',
+        fileType: 'pdf',
+        docNumber: 'B-1',
+        category: '商务合同',
+        rawFileBase64: pdfBase64,
+        content: '',
+        pageCount: 1,
+        status: 'pending',
+        stamps: [],
+        createdBy: bAdmin.id,
+        createdAt: '2026-11-20',
+        updatedAt: '2026-11-20',
+      },
+      compB.id
+    );
+
+    // Strict tenant isolation on lists, direct getters, and file ownership
+    assert.deepEqual(
+      store.listDocuments(DEFAULT_COMPANY_ID).map((d) => d.id),
+      ['doc-comp-a']
+    );
+    assert.deepEqual(
+      store.listDocuments(compB.id).map((d) => d.id),
+      ['doc-comp-b']
+    );
+    assert.equal(store.getDocumentById('doc-comp-b', DEFAULT_COMPANY_ID), null);
+    assert.equal(store.getDocumentById('doc-comp-a', compB.id), null);
+    assert.equal(store.getSealById('seal-comp-b', DEFAULT_COMPANY_ID), null);
+    assert.equal(store.getSealById('seal-comp-a', compB.id), null);
+
+    assert.equal(store.canCompanyAccessFile('documents', docA.storedFileName!, DEFAULT_COMPANY_ID), true);
+    assert.equal(store.canCompanyAccessFile('documents', docA.storedFileName!, compB.id), false);
+    assert.equal(store.canCompanyAccessFile('documents', docB.storedFileName!, DEFAULT_COMPANY_ID), false);
+    assert.equal(store.canCompanyAccessFile('seals', sealB.imageFileName!, DEFAULT_COMPANY_ID), false);
+    assert.equal(store.canCompanyAccessFile('seals', sealA.imageFileName!, compB.id), false);
+
+    // Company B admin authenticates and gets a session
+    const loginB = store.authenticate('friend_admin', 'Password123');
+    assert.equal(loginB.ok, true);
+    const sessionB = store.createSession(bAdmin.id, compB.id);
+    assert.ok(store.getSessionContext(sessionB.token));
+
+    // Disabling Company B immediately invalidates active sessions and blocks fresh logins
+    store.updateCompanyStatus(compB.id, 'disabled');
+    assert.equal(store.getSessionContext(sessionB.token), null);
+
+    const loginBlocked = store.authenticate('friend_admin', 'Password123');
+    assert.equal(loginBlocked.ok, false);
+    if (!loginBlocked.ok) {
+      assert.equal(loginBlocked.reason, 'company_disabled');
+    }
+  } finally {
+    store.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

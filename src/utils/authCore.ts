@@ -1,6 +1,8 @@
 import type { User } from '../types/index.ts';
 
 export const AUTH_SESSION_STORAGE_KEY = 'signcraft_auth_session_v1';
+export const DEFAULT_COMPANY_ID = 'company-benyun';
+export const DEFAULT_COMPANY_NAME = '广州奔云人工智能科技有限公司';
 export const INITIAL_ADMIN_USERNAME = '黄微';
 export const INITIAL_ADMIN_ID = 'user-admin';
 export const MIN_PASSWORD_LENGTH = 4;
@@ -130,6 +132,9 @@ export function buildDefaultAdminUser(
 ): User {
   return {
     id: INITIAL_ADMIN_ID,
+    companyId: DEFAULT_COMPANY_ID,
+    companyName: DEFAULT_COMPANY_NAME,
+    isPlatformAdmin: true,
     username: INITIAL_ADMIN_USERNAME,
     passwordHash: INITIAL_ADMIN_PASSWORD_HASH,
     status: 'active',
@@ -156,18 +161,24 @@ export function ensureBootstrapUsers(rawUsers: User[]): {
     .map((u) => {
       const normalizedUsername = (u.username || u.name || '').trim();
       const normalizedStatus = u.status || 'active';
+      const normalizedCompanyId = (u.companyId || '').trim() || DEFAULT_COMPANY_ID;
+      const normalizedIsPlatformAdmin = u.id === INITIAL_ADMIN_ID;
       const normalizedSealIds = Array.isArray(u.authorizedSealIds)
         ? u.authorizedSealIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
         : [];
       if (
         u.username !== normalizedUsername ||
         u.status !== normalizedStatus ||
+        u.companyId !== normalizedCompanyId ||
+        Boolean(u.isPlatformAdmin) !== normalizedIsPlatformAdmin ||
         !Array.isArray(u.authorizedSealIds)
       ) {
         changed = true;
       }
       return {
         ...u,
+        companyId: normalizedCompanyId,
+        isPlatformAdmin: normalizedIsPlatformAdmin,
         name: (u.name || normalizedUsername || '未命名用户').trim(),
         username: normalizedUsername,
         role: u.role === 'admin' || u.role === 'signer' || u.role === 'auditor' ? u.role : 'signer',
@@ -179,25 +190,36 @@ export function ensureBootstrapUsers(rawUsers: User[]): {
       };
     });
 
-  // 1. Check if '黄微' already exists
+  // 1. Check if 'user-admin' or '黄微' already exists
   const huangWeiIdx = list.findIndex(
-    (u) => u.username === INITIAL_ADMIN_USERNAME || u.name === INITIAL_ADMIN_USERNAME
+    (u) => u.id === INITIAL_ADMIN_ID || u.username === INITIAL_ADMIN_USERNAME || u.name === INITIAL_ADMIN_USERNAME
   );
 
   if (huangWeiIdx >= 0) {
     const existing = list[huangWeiIdx];
+    const isLegacyPreAuthAdmin = existing.id === INITIAL_ADMIN_ID && !existing.passwordHash;
     const nextAdmin: User = {
       ...existing,
-      username: INITIAL_ADMIN_USERNAME,
+      companyId: existing.companyId || DEFAULT_COMPANY_ID,
+      isPlatformAdmin: existing.id === INITIAL_ADMIN_ID,
+      username: isLegacyPreAuthAdmin
+        ? INITIAL_ADMIN_USERNAME
+        : existing.username || INITIAL_ADMIN_USERNAME,
+      name: isLegacyPreAuthAdmin
+        ? INITIAL_ADMIN_USERNAME
+        : existing.name || INITIAL_ADMIN_USERNAME,
       role: 'admin',
       status: 'active',
       passwordHash: existing.passwordHash || INITIAL_ADMIN_PASSWORD_HASH,
     };
     if (
       existing.username !== nextAdmin.username ||
+      existing.name !== nextAdmin.name ||
       existing.role !== nextAdmin.role ||
       existing.status !== nextAdmin.status ||
-      existing.passwordHash !== nextAdmin.passwordHash
+      existing.passwordHash !== nextAdmin.passwordHash ||
+      existing.companyId !== nextAdmin.companyId ||
+      Boolean(existing.isPlatformAdmin) !== Boolean(nextAdmin.isPlatformAdmin)
     ) {
       list[huangWeiIdx] = nextAdmin;
       changed = true;
@@ -205,27 +227,7 @@ export function ensureBootstrapUsers(rawUsers: User[]): {
     return { users: list, changed, adminUser: nextAdmin };
   }
 
-  // 2. Check if legacy pre-auth 'user-admin' exists without a passwordHash
-  const legacyAdminIdx = list.findIndex((u) => u.id === INITIAL_ADMIN_ID && !u.passwordHash);
-  if (legacyAdminIdx >= 0) {
-    const legacy = list[legacyAdminIdx];
-    const upgradedAdmin: User = {
-      ...legacy,
-      username: INITIAL_ADMIN_USERNAME,
-      name: INITIAL_ADMIN_USERNAME,
-      role: 'admin',
-      title: '法定代表人 / 系统管理员',
-      email: 'burncloud.com@gmail.com',
-      phone: '188 2508 6801',
-      status: 'active',
-      passwordHash: INITIAL_ADMIN_PASSWORD_HASH,
-    };
-    list[legacyAdminIdx] = upgradedAdmin;
-    changed = true;
-    return { users: list, changed, adminUser: upgradedAdmin };
-  }
-
-  // 3. Otherwise prepend the initial admin account '黄微'
+  // 2. Otherwise prepend the initial admin account '黄微'
   const newAdmin = buildDefaultAdminUser();
   list.unshift(newAdmin);
   changed = true;
@@ -236,6 +238,7 @@ export type AuthFailureReason =
   | 'empty_fields'
   | 'user_not_found'
   | 'disabled'
+  | 'company_disabled'
   | 'invalid_password';
 
 export type AuthResult =
@@ -252,16 +255,23 @@ export function authenticateUser(users: User[], accountInput: string, passwordIn
     };
   }
 
-  const matchedUser = users.find((u) => {
-    const uname = (u.username || '').trim();
-    const display = (u.name || '').trim();
-    const email = (u.email || '').trim().toLowerCase();
-    return (
-      uname === account ||
-      display === account ||
-      (account.includes('@') && email === account.toLowerCase())
-    );
-  });
+  const lowerAccount = account.toLowerCase();
+
+  // 1. Exact case-insensitive globally unique username match first
+  let matchedUser = users.find((u) => (u.username || '').trim().toLowerCase() === lowerAccount);
+
+  // 2. Fall back to unambiguous display name or email match
+  if (!matchedUser) {
+    const byName = users.filter((u) => (u.name || '').trim() === account);
+    if (byName.length === 1) {
+      matchedUser = byName[0];
+    } else if (account.includes('@')) {
+      const byEmail = users.filter((u) => (u.email || '').trim().toLowerCase() === lowerAccount);
+      if (byEmail.length === 1) {
+        matchedUser = byEmail[0];
+      }
+    }
+  }
 
   if (!matchedUser) {
     return {

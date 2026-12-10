@@ -30,9 +30,15 @@ export function normalizeUserRecord(raw: unknown): User | null {
     u.role === 'admin' || u.role === 'signer' || u.role === 'auditor' ? u.role : 'signer';
   const status: User['status'] = u.status === 'disabled' ? 'disabled' : 'active';
 
+  const companyId = asString(u.companyId).trim() || undefined;
+  const companyName = asString(u.companyName).trim() || undefined;
+
   return {
     ...u,
     id,
+    companyId,
+    companyName,
+    isPlatformAdmin: Boolean(u.isPlatformAdmin),
     name,
     username,
     role,
@@ -65,9 +71,12 @@ export function normalizeSealRecord(raw: unknown): Seal | null {
     ? (s.type as Seal['type'])
     : 'company';
 
+  const companyId = asString(s.companyId).trim() || undefined;
+
   return {
     ...s,
     id,
+    companyId,
     name: asString(s.name, '未命名印章'),
     type,
     imageUrl: asString(s.imageUrl, ''),
@@ -139,9 +148,12 @@ export function normalizeDocumentRecord(raw: unknown): DocumentItem | null {
   const status: DocumentItem['status'] =
     d.status === 'signed' || d.status === 'archived' ? d.status : 'pending';
 
+  const companyId = asString(d.companyId).trim() || undefined;
+
   return {
     ...d,
     id,
+    companyId,
     title,
     fileName,
     fileType: inferDocumentFileType(d.fileType, fileName || title),
@@ -162,8 +174,10 @@ export function normalizeAuditRecord(raw: unknown, idx = 0): AuditRecord | null 
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as Partial<AuditRecord>;
   const id = asString(rec.id, `audit-recovered-${idx}`).trim() || `audit-recovered-${idx}`;
+  const companyId = asString(rec.companyId).trim() || undefined;
   return {
     id,
+    companyId,
     timestamp: asString(rec.timestamp, ''),
     docId: asString(rec.docId, ''),
     docTitle: asString(rec.docTitle, '系统记录'),

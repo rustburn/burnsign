@@ -23,6 +23,8 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
         return <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700">退出登录</span>;
       case 'change_password':
         return <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-700">密码安全变更</span>;
+      case 'manage_company':
+        return <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700">公司租户管理</span>;
       default:
         return <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-700">操作记录</span>;
     }

@@ -2,11 +2,32 @@ import html2canvas from 'html2canvas-pro';
 import { PDFDocument, degrees } from 'pdf-lib';
 import type { DocumentItem, PlacedStamp } from '../types/index.ts';
 import { base64ToUint8Array } from './documentParser.ts';
+import {
+  inferDocumentFileType,
+  isValidPdfBuffer,
+  resolveOfficeExtension,
+} from './nativePdfEngine.ts';
 import { mapStampToPdfPages, type RenderedPageBox } from './pdfStamperCore.ts';
+
+export const MAX_SINGLE_PAGE_CANVAS_SIDE = 4096;
+export const MISSING_ORIGINAL_FILE_ERROR = '原文件缺失，无法导出';
 
 export interface VectorPdfExportContext {
   pdfBytes: Uint8Array;
-  pageBoxes: RenderedPageBox[];
+  pageBoxes?: RenderedPageBox[];
+}
+
+export function computeSafeCanvasScale(
+  width: number,
+  height: number,
+  preferredScale: number = 2,
+  maxSide: number = MAX_SINGLE_PAGE_CANVAS_SIDE
+): number {
+  const safeW = Math.max(1, Number.isFinite(width) ? width : 1);
+  const safeH = Math.max(1, Number.isFinite(height) ? height : 1);
+  const maxDim = Math.max(safeW, safeH);
+  const maxAllowed = maxSide / maxDim;
+  return Math.max(0.25, Math.min(preferredScale, maxAllowed));
 }
 
 export async function buildPdfPageBoxesFromBytes(
@@ -177,8 +198,12 @@ export async function exportStampedPdfVector(
   stamps: PlacedStamp[],
   pageBoxes: RenderedPageBox[]
 ): Promise<Uint8Array> {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const pages = pdfDoc.getPages();
+  const effectiveBoxes =
+    Array.isArray(pageBoxes) && pageBoxes.length > 0
+      ? pageBoxes
+      : await buildPdfPageBoxesFromBytes(pdfBytes);
 
   for (const stamp of stamps) {
     const { pngBytes, logicalWidth, logicalHeight } = await renderStampToPngBytes(stamp);
@@ -192,7 +217,7 @@ export async function exportStampedPdfVector(
         rotation: stamp.rotation,
         opacity: stamp.opacity,
       },
-      pageBoxes
+      effectiveBoxes
     );
 
     for (const p of placements) {
@@ -213,6 +238,98 @@ export async function exportStampedPdfVector(
 }
 
 /**
+ * Resolves original PDF bytes for vector stamping:
+ * 1) Uses in-memory vectorPdfContext.pdfBytes when valid
+ * 2) Falls back to doc.rawFileBase64 or re-fetches doc.fileUrl / storedFileName from server
+ * 3) Converts Office source bytes via /api/office-to-pdf when needed
+ * Returns null if original PDF bytes cannot be obtained.
+ */
+export async function resolveOriginalPdfBytesForExport(
+  doc: DocumentItem,
+  vectorPdfContext?: VectorPdfExportContext | null,
+  fetcher: typeof fetch = fetch
+): Promise<Uint8Array | null> {
+  if (
+    vectorPdfContext?.pdfBytes &&
+    vectorPdfContext.pdfBytes.length > 0 &&
+    isValidPdfBuffer(vectorPdfContext.pdfBytes)
+  ) {
+    return vectorPdfContext.pdfBytes;
+  }
+
+  let rawBytes: Uint8Array | null = null;
+  if (typeof doc.rawFileBase64 === 'string' && doc.rawFileBase64.trim().length > 0) {
+    const decoded = base64ToUint8Array(doc.rawFileBase64);
+    if (decoded.length > 0) {
+      rawBytes = decoded;
+    }
+  }
+
+  if (!rawBytes) {
+    const targetUrl =
+      doc.fileUrl ||
+      (doc.storedFileName ? `/api/files/documents/${encodeURIComponent(doc.storedFileName)}` : '');
+    if (targetUrl) {
+      try {
+        const resp = await fetcher(targetUrl, { credentials: 'same-origin' });
+        if (resp.ok) {
+          const arr = await resp.arrayBuffer();
+          if (arr.byteLength > 0) {
+            rawBytes = new Uint8Array(arr);
+          }
+        }
+      } catch {
+        rawBytes = null;
+      }
+    }
+  }
+
+  if (!rawBytes || rawBytes.length === 0) {
+    return null;
+  }
+
+  if (isValidPdfBuffer(rawBytes)) {
+    return rawBytes;
+  }
+
+  const docType = inferDocumentFileType(doc.fileType, doc.fileName || doc.title);
+  if (docType === 'docx' || docType === 'xlsx') {
+    try {
+      const ext = resolveOfficeExtension({
+        fileName: doc.fileName || doc.title,
+        explicitExt: docType === 'xlsx' ? 'xlsx' : 'docx',
+        buffer: rawBytes,
+      });
+      const rawBuffer = rawBytes.buffer.slice(
+        rawBytes.byteOffset,
+        rawBytes.byteOffset + rawBytes.byteLength
+      ) as ArrayBuffer;
+      const resp = await fetcher('/api/office-to-pdf', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Office-Ext': ext,
+          'X-Source-Filename': encodeURIComponent(doc.fileName || doc.title || ''),
+        },
+        body: rawBuffer,
+      });
+      if (resp.ok) {
+        const pdfArr = await resp.arrayBuffer();
+        const converted = new Uint8Array(pdfArr);
+        if (converted.length > 0 && isValidPdfBuffer(converted)) {
+          return converted;
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Triggers browser file download from a Blob
  */
 export function triggerBlobDownload(blob: Blob, filename: string) {
@@ -228,67 +345,142 @@ export function triggerBlobDownload(blob: Blob, filename: string) {
   }, 1500);
 }
 
+interface PageCaptureRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /**
- * High-fidelity DOM capture using html2canvas-pro.
- * Natively supports Tailwind CSS v4, oklch() color models, borders, fonts, and placed stamps.
+ * Captures a single page region of the paper element using html2canvas-pro,
+ * strictly enforcing single-page canvas dimensions <= 4096px on every side.
  */
-export async function capturePaperToCanvas(paperElement: HTMLElement): Promise<HTMLCanvasElement> {
+async function captureSinglePageRegion(
+  paperElement: HTMLElement,
+  rect: PageCaptureRect
+): Promise<HTMLCanvasElement> {
+  const safeScale = computeSafeCanvasScale(
+    rect.width,
+    rect.height,
+    2,
+    MAX_SINGLE_PAGE_CANVAS_SIDE
+  );
+
+  const canvas = await html2canvas(paperElement, {
+    scale: safeScale,
+    useCORS: true,
+    allowTaint: true,
+    backgroundColor: '#ffffff',
+    logging: false,
+    scrollX: 0,
+    scrollY: 0,
+    x: rect.x,
+    y: rect.y,
+    width: rect.width,
+    height: rect.height,
+    windowWidth: Math.max(window.innerWidth || 1440, 1440),
+    windowHeight: Math.max(window.innerHeight || 1040, 1040),
+    onclone: (_clonedDoc, clonedElement) => {
+      clonedElement.style.transform = 'none';
+      clonedElement.style.boxShadow = 'none';
+      clonedElement.style.margin = '0 auto';
+      clonedElement.style.transition = 'none';
+
+      const clonedSections = clonedElement.querySelectorAll('section.docx, .pdf-page-sheet');
+      clonedSections.forEach((s) => {
+        (s as HTMLElement).style.boxShadow = 'none';
+        (s as HTMLElement).style.border = 'none';
+        (s as HTMLElement).style.outline = 'none';
+      });
+    },
+    ignoreElements: (element) => {
+      return (
+        element.hasAttribute('data-export-ignore') ||
+        element.classList.contains('export-ignore') ||
+        element.getAttribute('data-html2canvas-ignore') === 'true'
+      );
+    },
+  });
+
+  if (canvas.width > MAX_SINGLE_PAGE_CANVAS_SIDE || canvas.height > MAX_SINGLE_PAGE_CANVAS_SIDE) {
+    const downScale = Math.min(
+      MAX_SINGLE_PAGE_CANVAS_SIDE / canvas.width,
+      MAX_SINGLE_PAGE_CANVAS_SIDE / canvas.height
+    );
+    const bounded = document.createElement('canvas');
+    bounded.width = Math.max(1, Math.min(MAX_SINGLE_PAGE_CANVAS_SIDE, Math.floor(canvas.width * downScale)));
+    bounded.height = Math.max(1, Math.min(MAX_SINGLE_PAGE_CANVAS_SIDE, Math.floor(canvas.height * downScale)));
+    const bctx = bounded.getContext('2d');
+    if (bctx) {
+      bctx.fillStyle = '#ffffff';
+      bctx.fillRect(0, 0, bounded.width, bounded.height);
+      bctx.drawImage(canvas, 0, 0, bounded.width, bounded.height);
+      return bounded;
+    }
+  }
+
+  return canvas;
+}
+
+/**
+ * Captures every page of paperElement individually into separate PNG canvases (max 4096px per side).
+ */
+export async function capturePagesToCanvases(
+  paperElement: HTMLElement
+): Promise<HTMLCanvasElement[]> {
   const origTransform = paperElement.style.transform;
   const origBoxShadow = paperElement.style.boxShadow;
   const origTransition = paperElement.style.transition;
 
   try {
-    // Reset scale transform temporarily for 1:1 pixel-perfect rasterization
     paperElement.style.transform = 'none';
     paperElement.style.boxShadow = 'none';
     paperElement.style.transition = 'none';
 
-    // Wait for DOM layout refresh
     await new Promise((resolve) => setTimeout(resolve, 80));
 
-    const paperWidth = paperElement.offsetWidth || 794;
-    const paperHeight = paperElement.offsetHeight || 1123;
+    const paperRect = paperElement.getBoundingClientRect();
+    const sections = Array.from(
+      paperElement.querySelectorAll('section.docx, .pdf-page-sheet')
+    ) as HTMLElement[];
 
-    const canvas = await html2canvas(paperElement, {
-      scale: 2, // 2x high-DPI output for crisp text and stamp lines
-      useCORS: true,
-      allowTaint: true,
-      backgroundColor: '#ffffff',
-      logging: false,
-      scrollX: 0,
-      scrollY: 0,
-      width: paperWidth,
-      height: paperHeight,
-      windowWidth: Math.max(window.innerWidth || 1440, 1440),
-      windowHeight: Math.max(window.innerHeight || 1040, 1040),
-      onclone: (_clonedDoc, clonedElement) => {
-        // Guarantee clean, unscaled rendering inside the capture sandbox
-        clonedElement.style.transform = 'none';
-        clonedElement.style.boxShadow = 'none';
-        clonedElement.style.margin = '0 auto';
-        clonedElement.style.transition = 'none';
-
-        // Strip elevation, borders & outline so printed pages are clean authentic sheets
-        const clonedSections = clonedElement.querySelectorAll('section.docx, .pdf-page-sheet');
-        clonedSections.forEach((s) => {
-          (s as HTMLElement).style.boxShadow = 'none';
-          (s as HTMLElement).style.border = 'none';
-          (s as HTMLElement).style.outline = 'none';
+    const pageRects: PageCaptureRect[] = [];
+    if (sections.length > 0) {
+      for (const section of sections) {
+        const secRect = section.getBoundingClientRect();
+        pageRects.push({
+          x: Math.max(0, Math.round(secRect.left - paperRect.left)),
+          y: Math.max(0, Math.round(secRect.top - paperRect.top)),
+          width: Math.max(1, Math.round(secRect.width || section.offsetWidth || 794)),
+          height: Math.max(1, Math.round(secRect.height || section.offsetHeight || 1123)),
         });
-      },
-      ignoreElements: (element) => {
-        // Exclude interactive drag handles, tooltips, or edit buttons from the final exported document
-        return (
-          element.hasAttribute('data-export-ignore') ||
-          element.classList.contains('export-ignore') ||
-          element.getAttribute('data-html2canvas-ignore') === 'true'
-        );
-      },
-    });
+      }
+    } else {
+      const paperWidth = Math.max(1, paperElement.offsetWidth || 794);
+      const paperHeight = Math.max(1, paperElement.offsetHeight || 1123);
+      const pageHeightPx = Math.max(1, Math.round(paperWidth * 1.414));
+      if (paperHeight <= pageHeightPx * 1.08) {
+        pageRects.push({ x: 0, y: 0, width: paperWidth, height: paperHeight });
+      } else {
+        const totalPages = Math.ceil(paperHeight / pageHeightPx);
+        for (let p = 0; p < totalPages; p++) {
+          const y = p * pageHeightPx;
+          const h = Math.min(pageHeightPx, paperHeight - y);
+          if (h > 0) {
+            pageRects.push({ x: 0, y, width: paperWidth, height: h });
+          }
+        }
+      }
+    }
 
-    return canvas;
+    const canvases: HTMLCanvasElement[] = [];
+    for (const rect of pageRects) {
+      const pageCanvas = await captureSinglePageRegion(paperElement, rect);
+      canvases.push(pageCanvas);
+    }
+    return canvases;
   } finally {
-    // Restore original styles
     paperElement.style.transform = origTransform;
     paperElement.style.boxShadow = origBoxShadow;
     paperElement.style.transition = origTransition;
@@ -316,8 +508,23 @@ export async function exportStampedWordDocx(doc: DocumentItem): Promise<{ succes
   return { success: true, filename };
 }
 
+function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error('Canvas toBlob 生成失败'));
+        return;
+      }
+      resolve(blob);
+    }, 'image/png');
+  });
+}
+
 /**
- * Main export function: Exports contract document to high-resolution multi-page PDF (vector pdf-lib when active) or PNG
+ * Main export function:
+ * - PDF export strictly uses original PDF bytes + pdf-lib vector stamping (never html2canvas long-image slicing).
+ *   If original bytes are unavailable even after fetching fileUrl, throws "原文件缺失，无法导出".
+ * - PNG export captures each page individually with canvas side strictly <= 4096px.
  */
 export async function exportStampedDocument(
   doc: DocumentItem,
@@ -329,18 +536,19 @@ export async function exportStampedDocument(
   const safeDocTitle = (doc.title || '合同文档').replace(/\.[^/.]+$/, '');
   const timestamp = new Date().toISOString().slice(0, 10);
 
-  // Vector PDF Stamping path: preserves full LibreOffice / native PDF vector fidelity
-  if (
-    format === 'pdf' &&
-    vectorPdfContext &&
-    vectorPdfContext.pdfBytes.length > 0 &&
-    vectorPdfContext.pageBoxes.length > 0
-  ) {
-    const stampedPdfBytes = await exportStampedPdfVector(
-      vectorPdfContext.pdfBytes,
-      stamps,
-      vectorPdfContext.pageBoxes
-    );
+  if (format === 'pdf') {
+    const pdfBytes = await resolveOriginalPdfBytesForExport(doc, vectorPdfContext);
+    if (!pdfBytes || pdfBytes.length === 0) {
+      throw new Error(MISSING_ORIGINAL_FILE_ERROR);
+    }
+
+    const providedBoxes = vectorPdfContext?.pageBoxes;
+    const pageBoxes =
+      Array.isArray(providedBoxes) && providedBoxes.length > 0
+        ? providedBoxes
+        : await buildPdfPageBoxesFromBytes(pdfBytes);
+
+    const stampedPdfBytes = await exportStampedPdfVector(pdfBytes, stamps, pageBoxes);
     const pdfBlob = new Blob([stampedPdfBytes.buffer as ArrayBuffer], {
       type: 'application/pdf',
     });
@@ -349,169 +557,32 @@ export async function exportStampedDocument(
     return { success: true, filename };
   }
 
+  // PNG export: per-page capture with strict <= 4096px canvas side limit
   if (!paperElement) {
     throw new Error('未检测到合同页面DOM节点，无法导出');
   }
 
-  // 1. Capture the paper element with all contract text and stamps rendered
-  const fullCanvas = await capturePaperToCanvas(paperElement);
-
-  // 2. Export as high-resolution PNG
-  if (format === 'png') {
-    return new Promise((resolve, reject) => {
-      fullCanvas.toBlob((blob) => {
-        if (!blob) {
-          reject(new Error('Canvas toBlob 生成失败'));
-          return;
-        }
-        const filename = `已盖章_${safeDocTitle}_${timestamp}.png`;
-        triggerBlobDownload(blob, filename);
-        resolve({ success: true, filename });
-      }, 'image/png');
-    });
+  const pageCanvases = await capturePagesToCanvases(paperElement);
+  if (pageCanvases.length === 0) {
+    throw new Error('未检测到可导出的合同页面');
   }
 
-  // 3. Fallback rasterized PDF path (only used in HTML template or docx-preview fallback mode)
-  const pdfDoc = await PDFDocument.create();
-  const a4WidthPt = 595.28;
-  const a4HeightPt = 841.89;
-  const pxToPt = 72 / 96;
-
-  // Check if paginated sections are present
-  const sections = Array.from(paperElement.querySelectorAll('section.docx, .pdf-page-sheet')) as HTMLElement[];
-
-  if (sections.length > 0) {
-    // Temporarily ensure unscaled coordinates when reading bounding rects
-    const origTransform = paperElement.style.transform;
-    paperElement.style.transform = 'none';
-    const paperRect = paperElement.getBoundingClientRect();
-    const captureScale = 2; // matching scale in capturePaperToCanvas
-
-    try {
-      for (let i = 0; i < sections.length; i++) {
-        const section = sections[i];
-        const secRect = section.getBoundingClientRect();
-        const cssLeft = Math.max(0, secRect.left - paperRect.left);
-        const cssTop = Math.max(0, secRect.top - paperRect.top);
-        const cssWidth = secRect.width || section.offsetWidth || 794;
-        const cssHeight = secRect.height || section.offsetHeight || 1123;
-
-        const secLeft = Math.round(cssLeft * captureScale);
-        const secTop = Math.round(cssTop * captureScale);
-        const secWidth = Math.max(1, Math.round(cssWidth * captureScale));
-        const secHeight = Math.max(1, Math.round(cssHeight * captureScale));
-
-        const pageCanvas = document.createElement('canvas');
-        pageCanvas.width = secWidth;
-        pageCanvas.height = secHeight;
-        const ctx = pageCanvas.getContext('2d');
-
-        if (ctx) {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, secWidth, secHeight);
-          ctx.drawImage(
-            fullCanvas,
-            secLeft,
-            secTop,
-            secWidth,
-            secHeight,
-            0,
-            0,
-            secWidth,
-            secHeight
-          );
-
-          const pagePngDataUrl = pageCanvas.toDataURL('image/png');
-          const pagePngBase64 = pagePngDataUrl.split(',')[1];
-          const pagePngBytes = base64ToUint8Array(pagePngBase64);
-          const pagePngImage = await pdfDoc.embedPng(pagePngBytes);
-
-          // Use exact section proportions in PDF points (matches A4 portrait, landscape, Letter 1:1)
-          const pageWidthPt = Number((cssWidth * pxToPt).toFixed(2)) || a4WidthPt;
-          const pageHeightPt = Number((cssHeight * pxToPt).toFixed(2)) || a4HeightPt;
-          const page = pdfDoc.addPage([pageWidthPt, pageHeightPt]);
-          page.drawImage(pagePngImage, {
-            x: 0,
-            y: 0,
-            width: pageWidthPt,
-            height: pageHeightPt,
-          });
-        }
-      }
-    } finally {
-      paperElement.style.transform = origTransform;
-    }
-  } else {
-    // Single page document or continuous document: slice or draw proportionally
-    const captureScale = 2;
-    const paperWidthPx = fullCanvas.width / captureScale;
-    const paperHeightPx = fullCanvas.height / captureScale;
-    const standardPageHeightPx = Math.round(paperWidthPx * 1.414); // 794 * 1.414 = ~1123px
-
-    if (paperHeightPx <= standardPageHeightPx * 1.08) {
-      // Single A4 page
-      const pngDataUrl = fullCanvas.toDataURL('image/png');
-      const pngBase64 = pngDataUrl.split(',')[1];
-      const pngBytes = base64ToUint8Array(pngBase64);
-      const pageImage = await pdfDoc.embedPng(pngBytes);
-
-      const page = pdfDoc.addPage([a4WidthPt, a4HeightPt]);
-      page.drawImage(pageImage, {
-        x: 0,
-        y: 0,
-        width: a4WidthPt,
-        height: a4HeightPt,
-      });
-    } else {
-      // Continuous document: paginate into multiple standard A4 pages
-      const totalPages = Math.ceil(paperHeightPx / standardPageHeightPx);
-      for (let p = 0; p < totalPages; p++) {
-        const sliceTop = p * standardPageHeightPx * captureScale;
-        const sliceHeight = Math.min(
-          standardPageHeightPx * captureScale,
-          fullCanvas.height - sliceTop
-        );
-        const pageCanvas = document.createElement('canvas');
-        pageCanvas.width = fullCanvas.width;
-        pageCanvas.height = standardPageHeightPx * captureScale;
-        const ctx = pageCanvas.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-          ctx.drawImage(
-            fullCanvas,
-            0,
-            sliceTop,
-            fullCanvas.width,
-            sliceHeight,
-            0,
-            0,
-            fullCanvas.width,
-            sliceHeight
-          );
-
-          const pagePngDataUrl = pageCanvas.toDataURL('image/png');
-          const pagePngBase64 = pagePngDataUrl.split(',')[1];
-          const pagePngBytes = base64ToUint8Array(pagePngBase64);
-          const pagePngImage = await pdfDoc.embedPng(pagePngBytes);
-
-          const page = pdfDoc.addPage([a4WidthPt, a4HeightPt]);
-          page.drawImage(pagePngImage, {
-            x: 0,
-            y: 0,
-            width: a4WidthPt,
-            height: a4HeightPt,
-          });
-        }
-      }
-    }
+  if (pageCanvases.length === 1) {
+    const blob = await canvasToPngBlob(pageCanvases[0]);
+    const filename = `已盖章_${safeDocTitle}_${timestamp}.png`;
+    triggerBlobDownload(blob, filename);
+    return { success: true, filename };
   }
 
-  const pdfBytes = await pdfDoc.save();
-  const pdfBlob = new Blob([pdfBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
-  const filename = `已盖章_${safeDocTitle}_${timestamp}.pdf`;
-
-  triggerBlobDownload(pdfBlob, filename);
-
-  return { success: true, filename };
+  let firstFilename = `已盖章_${safeDocTitle}_${timestamp}_第1页.png`;
+  for (let i = 0; i < pageCanvases.length; i++) {
+    const blob = await canvasToPngBlob(pageCanvases[i]);
+    const pageFilename = `已盖章_${safeDocTitle}_${timestamp}_第${i + 1}页.png`;
+    if (i === 0) firstFilename = pageFilename;
+    triggerBlobDownload(blob, pageFilename);
+    if (i < pageCanvases.length - 1) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  return { success: true, filename: `${firstFilename} 等 ${pageCanvases.length} 页` };
 }

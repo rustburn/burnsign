@@ -24,7 +24,9 @@ interface UserManagementModalProps {
   users: User[];
   seals: Seal[];
   currentUser: User;
-  onAddUser: (user: Omit<User, 'id' | 'createdAt'>) => void;
+  onAddUser: (
+    user: Omit<User, 'id' | 'createdAt'> & { password?: string }
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
   onUpdateUserPermissions: (userId: string, sealIds: string[]) => void;
   onDeleteUser: (userId: string) => void;
   onResetUserPassword: (userId: string, newPassword: string) => void;
@@ -81,8 +83,11 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     }
   };
 
-  const handleCreateUser = (e: React.FormEvent) => {
+  const [isCreatingUser, setIsCreatingUser] = useState(false);
+
+  const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreatingUser) return;
     const validation = validateNewUserCredentials({
       name,
       username,
@@ -94,30 +99,42 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
       return;
     }
 
-    onAddUser({
-      name: name.trim(),
-      username: validation.cleanUsername,
-      passwordHash: hashPassword(password),
-      status: 'active',
-      role,
-      title: title.trim() || (role === 'admin' ? '系统管理员' : '签署经办人'),
-      department: department.trim() || '业务部',
-      email: email.trim() || `${validation.cleanUsername.toLowerCase()}@company.com`,
-      phone: phone.trim() || '138-0000-0000',
-      avatar,
-      authorizedSealIds: selectedSealIds,
-    });
-
-    // Reset form
-    setName('');
-    setUsername('');
-    setPassword('');
-    setTitle('');
-    setEmail('');
-    setPhone('');
-    setSelectedSealIds([]);
-    setShowAddForm(false);
+    setIsCreatingUser(true);
     setFormError('');
+    try {
+      const result = await onAddUser({
+        name: name.trim(),
+        username: validation.cleanUsername,
+        password,
+        passwordHash: hashPassword(password),
+        status: 'active',
+        role,
+        title: title.trim() || (role === 'admin' ? '公司管理员' : '签署经办人'),
+        department: department.trim() || '业务部',
+        email: email.trim() || `${validation.cleanUsername.toLowerCase()}@company.com`,
+        phone: phone.trim() || '138-0000-0000',
+        avatar,
+        authorizedSealIds: selectedSealIds,
+      });
+
+      if (!result.ok) {
+        setFormError(result.error);
+        return;
+      }
+
+      // Reset form
+      setName('');
+      setUsername('');
+      setPassword('');
+      setTitle('');
+      setEmail('');
+      setPhone('');
+      setSelectedSealIds([]);
+      setShowAddForm(false);
+      setFormError('');
+    } finally {
+      setIsCreatingUser(false);
+    }
   };
 
   const handleConfirmResetPassword = (userId: string) => {
@@ -249,9 +266,9 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                 onChange={(e) => setRole(e.target.value as UserRole)}
                 className="w-full px-3 py-2 border rounded-lg text-xs focus:ring-2 focus:ring-red-500"
               >
-                <option value="signer">盖章签署员 (可使用授权的印章盖章)</option>
-                <option value="admin">系统管理员 (全权管理印章库与全部用户)</option>
-                <option value="auditor">审计员 (只读查看存证防伪日志)</option>
+                <option value="signer">盖章签署员 (可使用本公司授权印章盖章)</option>
+                <option value="admin">公司管理员 (全权管理本公司印章库与全部用户)</option>
+                <option value="auditor">审计员 (只读查看本公司存证防伪日志)</option>
               </select>
             </div>
 
@@ -478,7 +495,13 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                         : 'bg-amber-100 text-amber-700'
                     }`}
                   >
-                    {u.role === 'admin' ? '系统管理员' : u.role === 'signer' ? '盖章签署人' : '内控审计'}
+                    {u.isPlatformAdmin
+                      ? '平台管理员'
+                      : u.role === 'admin'
+                        ? '公司管理员'
+                        : u.role === 'signer'
+                          ? '盖章签署人'
+                          : '内控审计'}
                   </span>
                 </div>
 

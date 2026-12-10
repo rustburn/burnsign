@@ -23,7 +23,6 @@ import {
   parseDocxFile,
   parseExcelFile,
   parsePdfFile,
-  formatWordDocumentHtml,
 } from '../utils/documentParser.ts';
 import {
   buildPdfPageBoxesFromBytes,
@@ -79,6 +78,7 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
   const [isParsing, setIsParsing] = useState(false);
   const [parseError, setParseError] = useState('');
   const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string>('');
 
   // Method 1: Pre-upload PDF / Native Word COM / WPS / Microsoft Graph engine state
   const [engineHealth, setEngineHealth] = useState<EngineHealthPayload | null>(null);
@@ -104,85 +104,78 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
 
   const handleQuickDownload = async (doc: DocumentItem) => {
     setDownloadingDocId(doc.id);
+    setDownloadError('');
     try {
       let base64 = doc.rawFileBase64;
       if (!base64) {
         base64 = (await hydrateDocumentBinaryFromServer(doc)) || undefined;
       }
 
-        if (base64) {
-          let pdfBytes = base64ToUint8Array(base64);
-          const isAlreadyPdf = doc.fileType === 'pdf' || isValidPdfBuffer(pdfBytes);
-          const docType = inferDocumentFileType(doc.fileType, doc.fileName || doc.title);
+      const docStamps = Array.isArray(doc.stamps) ? doc.stamps : [];
+      let vectorContext: { pdfBytes: Uint8Array; pageBoxes: Awaited<ReturnType<typeof buildPdfPageBoxesFromBytes>> } | null = null;
 
-          if (!isAlreadyPdf && (docType === 'docx' || docType === 'xlsx')) {
-            try {
-              const healthResp = await fetch('/api/health').catch(() => null);
-              const healthJson = healthResp?.ok
-                ? ((await healthResp.json()) as EngineHealthPayload)
-                : null;
-              const canConvert =
-                docType === 'xlsx'
-                  ? (healthJson?.calcAvailable ?? healthJson?.libreOfficeAvailable) !== false
-                  : healthJson?.libreOfficeAvailable !== false;
+      if (base64) {
+        let pdfBytes = base64ToUint8Array(base64);
+        const isAlreadyPdf = doc.fileType === 'pdf' || isValidPdfBuffer(pdfBytes);
+        const docType = inferDocumentFileType(doc.fileType, doc.fileName || doc.title);
 
-              if (canConvert) {
-                const rawBuffer = pdfBytes.buffer.slice(
-                  pdfBytes.byteOffset,
-                  pdfBytes.byteOffset + pdfBytes.byteLength
-                ) as ArrayBuffer;
-                const ext = resolveOfficeExtension({
-                  fileName: doc.fileName || doc.title,
-                  explicitExt: docType === 'xlsx' ? 'xlsx' : 'docx',
-                  buffer: pdfBytes,
-                });
-                const resp = await fetch('/api/office-to-pdf', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/octet-stream',
-                    'X-Office-Ext': ext,
-                    'X-Source-Filename': encodeURIComponent(doc.fileName || doc.title || ''),
-                  },
-                  body: rawBuffer,
-                });
-                if (resp.ok) {
-                  pdfBytes = new Uint8Array(await resp.arrayBuffer());
-                }
+        if (!isAlreadyPdf && (docType === 'docx' || docType === 'xlsx')) {
+          try {
+            const healthResp = await fetch('/api/health').catch(() => null);
+            const healthJson = healthResp?.ok
+              ? ((await healthResp.json()) as EngineHealthPayload)
+              : null;
+            const canConvert =
+              docType === 'xlsx'
+                ? (healthJson?.calcAvailable ?? healthJson?.libreOfficeAvailable) !== false
+                : healthJson?.libreOfficeAvailable !== false;
+
+            if (canConvert) {
+              const rawBuffer = pdfBytes.buffer.slice(
+                pdfBytes.byteOffset,
+                pdfBytes.byteOffset + pdfBytes.byteLength
+              ) as ArrayBuffer;
+              const ext = resolveOfficeExtension({
+                fileName: doc.fileName || doc.title,
+                explicitExt: docType === 'xlsx' ? 'xlsx' : 'docx',
+                buffer: pdfBytes,
+              });
+              const resp = await fetch('/api/office-to-pdf', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                  'Content-Type': 'application/octet-stream',
+                  'X-Office-Ext': ext,
+                  'X-Source-Filename': encodeURIComponent(doc.fileName || doc.title || ''),
+                },
+                body: rawBuffer,
+              });
+              if (resp.ok) {
+                pdfBytes = new Uint8Array(await resp.arrayBuffer());
               }
-            } catch {
-              // Fall through to DOM fallback if converter unavailable
             }
+          } catch {
+            // Let exportStampedDocument re-fetch or report missing original file
           }
+        }
 
-        const docStamps = Array.isArray(doc.stamps) ? doc.stamps : [];
         if (isValidPdfBuffer(pdfBytes)) {
           const pageBoxes = await buildPdfPageBoxesFromBytes(pdfBytes);
-          await exportStampedDocument(doc, docStamps, null, 'pdf', {
-            pdfBytes,
-            pageBoxes,
-          });
-          return;
+          vectorContext = { pdfBytes, pageBoxes };
         }
       }
 
-      const tempDiv = document.createElement('div');
-      tempDiv.style.position = 'fixed';
-      tempDiv.style.left = '-9999px';
-      tempDiv.style.top = '-9999px';
-      tempDiv.style.width = '794px';
-      tempDiv.style.minHeight = '1123px';
-      tempDiv.style.background = '#ffffff';
-      tempDiv.innerHTML = formatWordDocumentHtml(doc.content || '');
-      document.body.appendChild(tempDiv);
-
-      try {
-        await exportStampedDocument(doc, Array.isArray(doc.stamps) ? doc.stamps : [], tempDiv, 'pdf');
-      } finally {
-        document.body.removeChild(tempDiv);
-      }
+      // Strictly vector-stamp original PDF bytes (auto re-fetches fileUrl if missing; never falls back to html2canvas)
+      await exportStampedDocument(
+        base64 ? { ...doc, rawFileBase64: base64 } : doc,
+        docStamps,
+        null,
+        'pdf',
+        vectorContext
+      );
     } catch (err: any) {
       console.error(err);
-      alert(`下载失败: ${err?.message || '请重试'}`);
+      setDownloadError(err?.message || '原文件缺失，无法导出');
     } finally {
       setDownloadingDocId(null);
     }
@@ -246,6 +239,7 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
 
             const resp = await fetch('/api/office-to-pdf', {
               method: 'POST',
+              credentials: 'same-origin',
               headers: {
                 'Content-Type': 'application/octet-stream',
                 'X-Office-Ext': ext,
@@ -395,6 +389,26 @@ export const DocumentListView: React.FC<DocumentListViewProps> = ({
           <span>上传盖章文档</span>
         </button>
       </div>
+
+      {downloadError && (
+        <div
+          role="alert"
+          className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-xs flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+            <span>导出失败：{downloadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDownloadError('')}
+            aria-label="关闭导出错误提示"
+            className="text-red-500 hover:text-red-700"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Filter & Search Bar */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white p-3 rounded-2xl border border-gray-200 shadow-xs">

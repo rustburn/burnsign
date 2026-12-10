@@ -174,3 +174,35 @@ export async function deleteBinaryFromIndexedDB(docId: string): Promise<void> {
     }
   });
 }
+
+export async function clearAllIndexedDBCache(): Promise<void> {
+  const database = await openBinaryDb();
+  if (!database) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const storeNames: string[] = [];
+      if (database.objectStoreNames.contains(IDB_STORE)) storeNames.push(IDB_STORE);
+      if (database.objectStoreNames.contains(IDB_PDF_STORE)) storeNames.push(IDB_PDF_STORE);
+      if (storeNames.length === 0) {
+        database.close();
+        resolve();
+        return;
+      }
+      const tx = database.transaction(storeNames, 'readwrite');
+      for (const name of storeNames) {
+        tx.objectStore(name).clear();
+      }
+      tx.oncomplete = () => {
+        database.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        database.close();
+        resolve();
+      };
+    } catch {
+      database.close();
+      resolve();
+    }
+  });
+}

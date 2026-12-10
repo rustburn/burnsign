@@ -1,9 +1,32 @@
 export type UserRole = 'admin' | 'signer' | 'auditor';
 export type UserAccountStatus = 'active' | 'disabled';
+export type CompanyStatus = 'active' | 'disabled';
+
+export interface Company {
+  id: string;
+  name: string;
+  status: CompanyStatus;
+  createdAt: string;
+}
+
+export interface CompanyAdminSummary {
+  id: string;
+  username: string;
+  name: string;
+  status: UserAccountStatus;
+  createdAt?: string;
+}
+
+export interface CompanyWithAdmins extends Company {
+  adminAccounts: CompanyAdminSummary[];
+}
 
 export interface User {
   id: string;
-  username?: string; // Unique login account identifier
+  companyId?: string;
+  companyName?: string;
+  isPlatformAdmin?: boolean;
+  username?: string; // Globally unique login account identifier
   passwordHash?: string; // Salted SHA-256 digest: sha256$<salt>$<hex>
   status?: UserAccountStatus;
   lastLoginAt?: string;
@@ -22,6 +45,7 @@ export type SealType = 'company' | 'contract' | 'finance' | 'legal' | 'personal'
 
 export interface Seal {
   id: string;
+  companyId?: string;
   name: string;
   type: SealType;
   imageUrl: string; // Serving URL (/api/files/seals/...) or Base64 Data URL while editing
@@ -76,6 +100,7 @@ export type DocumentFileType = 'template' | 'docx' | 'pdf' | 'xlsx';
 
 export interface DocumentItem {
   id: string;
+  companyId?: string;
   title: string;
   docNumber: string;
   category: string;
@@ -99,6 +124,7 @@ export interface DocumentItem {
 
 export interface AuditRecord {
   id: string;
+  companyId?: string;
   docId: string;
   docTitle: string;
   action:
@@ -110,7 +136,8 @@ export interface AuditRecord {
     | 'export_document'
     | 'user_login'
     | 'user_logout'
-    | 'change_password';
+    | 'change_password'
+    | 'manage_company';
   operatorId: string;
   operatorName: string;
   sealName?: string;

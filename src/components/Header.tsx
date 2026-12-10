@@ -1,11 +1,25 @@
 import React from 'react';
 import { User } from '../types/index.ts';
-import { ShieldCheck, FileText, Stamp, Users, History, ChevronDown, Smartphone, LogOut, KeyRound, Lock } from './Icons.tsx';
+import {
+  ShieldCheck,
+  FileText,
+  Stamp,
+  Users,
+  History,
+  ChevronDown,
+  Smartphone,
+  LogOut,
+  KeyRound,
+  Lock,
+  Building2,
+} from './Icons.tsx';
+
+export type AppTab = 'workspace' | 'documents' | 'seals' | 'users' | 'audit' | 'companies';
 
 interface HeaderProps {
   currentUser: User;
-  activeTab: 'workspace' | 'documents' | 'seals' | 'users' | 'audit';
-  onSelectTab: (tab: 'workspace' | 'documents' | 'seals' | 'users' | 'audit') => void;
+  activeTab: AppTab;
+  onSelectTab: (tab: AppTab) => void;
   isMobilePreview: boolean;
   onToggleMobilePreview: () => void;
   isCloudSynced?: boolean;
@@ -31,14 +45,33 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [showUserDropdown, setShowUserDropdown] = React.useState(false);
 
-  const getRoleBadge = (role: User['role']) => {
-    switch (role) {
+  const getRoleBadge = (user: User) => {
+    if (user.isPlatformAdmin) {
+      return (
+        <span className="hidden lg:inline-flex px-2 py-0.5 rounded text-[11px] font-semibold bg-red-100 text-red-700 border border-red-200 whitespace-nowrap shrink-0">
+          平台管理员
+        </span>
+      );
+    }
+    switch (user.role) {
       case 'admin':
-        return <span className="hidden lg:inline-flex px-2 py-0.5 rounded text-[11px] font-semibold bg-red-100 text-red-700 border border-red-200 whitespace-nowrap shrink-0">系统管理员</span>;
+        return (
+          <span className="hidden lg:inline-flex px-2 py-0.5 rounded text-[11px] font-semibold bg-red-100 text-red-700 border border-red-200 whitespace-nowrap shrink-0">
+            公司管理员
+          </span>
+        );
       case 'signer':
-        return <span className="hidden lg:inline-flex px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-100 text-blue-700 border border-blue-200 whitespace-nowrap shrink-0">盖章签署员</span>;
+        return (
+          <span className="hidden lg:inline-flex px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-100 text-blue-700 border border-blue-200 whitespace-nowrap shrink-0">
+            盖章签署员
+          </span>
+        );
       case 'auditor':
-        return <span className="hidden lg:inline-flex px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-700 border border-amber-200 whitespace-nowrap shrink-0">审计合规员</span>;
+        return (
+          <span className="hidden lg:inline-flex px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-700 border border-amber-200 whitespace-nowrap shrink-0">
+            审计合规员
+          </span>
+        );
     }
   };
 
@@ -61,7 +94,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </span>
                 {isCloudSynced && pendingSyncCount === 0 ? (
                   <span
-                    className="hidden xl:inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full whitespace-nowrap shrink-0"
+                    className="hidden 2xl:inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full whitespace-nowrap shrink-0"
                     title="SQLite · 文件直存"
                   >
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
@@ -88,8 +121,8 @@ export const Header: React.FC<HeaderProps> = ({
                   </button>
                 )}
               </div>
-              <p className="text-[11px] text-gray-500 hidden 2xl:block whitespace-nowrap truncate">
-                多用户安全印章管理与在线签署存证平台
+              <p className="text-[11px] text-gray-500 hidden 2xl:block whitespace-nowrap truncate max-w-[240px]">
+                {currentUser.companyName || '多用户安全印章管理与在线签署存证平台'}
               </p>
             </div>
           </div>
@@ -151,6 +184,19 @@ export const Header: React.FC<HeaderProps> = ({
               <History className="w-4 h-4 shrink-0" />
               <span>存证日志</span>
             </button>
+            {currentUser.isPlatformAdmin && (
+              <button
+                onClick={() => onSelectTab('companies')}
+                className={`flex items-center gap-1.5 px-2 lg:px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
+                  activeTab === 'companies'
+                    ? 'bg-white text-red-700 shadow-xs font-semibold'
+                    : 'text-gray-600 hover:text-gray-900 hover:bg-white/50'
+                }`}
+              >
+                <Building2 className="w-4 h-4 shrink-0" />
+                <span>公司管理</span>
+              </button>
+            )}
           </nav>
 
           {/* User Account Controls (Password-authenticated session only) */}
@@ -184,10 +230,10 @@ export const Header: React.FC<HeaderProps> = ({
                 <div className="text-left hidden md:block min-w-0">
                   <div className="flex items-center gap-1.5 whitespace-nowrap">
                     <span className="text-xs font-bold text-gray-900 whitespace-nowrap">{currentUser.name}</span>
-                    {getRoleBadge(currentUser.role)}
+                    {getRoleBadge(currentUser)}
                   </div>
                   <p className="text-[10px] text-gray-500 hidden xl:block max-w-[160px] truncate">
-                    {currentUser.department} · {currentUser.title}
+                    {currentUser.companyName || `${currentUser.department} · ${currentUser.title}`}
                   </p>
                 </div>
                 <ChevronDown className="w-3.5 h-3.5 text-gray-500 shrink-0" />
@@ -203,9 +249,14 @@ export const Header: React.FC<HeaderProps> = ({
                     <div className="px-3.5 py-2.5 border-b border-gray-100">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-sm font-bold text-gray-900">{currentUser.name}</span>
-                        {getRoleBadge(currentUser.role)}
+                        {getRoleBadge(currentUser)}
                       </div>
-                      <p className="text-[11px] text-gray-500 mt-1">
+                      {currentUser.companyName && (
+                        <p className="text-[11px] font-medium text-red-700 mt-1 truncate">
+                          {currentUser.companyName}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-gray-500 mt-0.5">
                         登录账号：<span className="font-mono text-gray-700">{currentUser.username || currentUser.name}</span>
                       </p>
                       <p className="text-[11px] text-gray-400 mt-0.5">
@@ -242,6 +293,20 @@ export const Header: React.FC<HeaderProps> = ({
                         >
                           <Users className="w-4 h-4 text-gray-500" />
                           <span>用户与印章授权管理</span>
+                        </button>
+                      )}
+
+                      {currentUser.isPlatformAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectTab('companies');
+                            setShowUserDropdown(false);
+                          }}
+                          className="w-full px-3.5 py-2 text-left text-xs text-gray-700 hover:bg-gray-50 flex items-center gap-2 transition-colors"
+                        >
+                          <Building2 className="w-4 h-4 text-red-500" />
+                          <span>公司租户管理</span>
                         </button>
                       )}
                     </div>

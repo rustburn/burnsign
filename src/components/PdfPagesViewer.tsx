@@ -84,6 +84,50 @@ function extractLineAnchors(
   }));
 }
 
+const MAX_CANVAS_SIDE_PX = 4096;
+
+async function renderPageDirectlyToCanvas(
+  page: pdfjsLib.PDFPageProxy,
+  canvas: HTMLCanvasElement
+): Promise<void> {
+  const cssViewport = page.getViewport({ scale: CSS_DPI_SCALE });
+  const maxCssSide = Math.max(1, cssViewport.width, cssViewport.height);
+  const backingScale = Math.min(HI_DPI_BACKING_SCALE, MAX_CANVAS_SIDE_PX / maxCssSide);
+  const renderViewport = page.getViewport({ scale: CSS_DPI_SCALE * backingScale });
+
+  canvas.width = Math.max(1, Math.min(MAX_CANVAS_SIDE_PX, Math.round(renderViewport.width)));
+  canvas.height = Math.max(1, Math.min(MAX_CANVAS_SIDE_PX, Math.round(renderViewport.height)));
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  await page.render({
+    canvas,
+    canvasContext: ctx,
+    viewport: renderViewport,
+  }).promise;
+}
+
+function measurePageBox(
+  meta: PageMeta,
+  pageIndex: number,
+  canvas: HTMLCanvasElement | undefined
+): RenderedPageBox {
+  const sheetEl = canvas?.parentElement;
+  return {
+    pageIndex,
+    left: sheetEl ? sheetEl.offsetLeft : 0,
+    top: sheetEl ? sheetEl.offsetTop : pageIndex * (meta.cssHeight + 24),
+    width: sheetEl ? sheetEl.offsetWidth || meta.cssWidth : meta.cssWidth,
+    height: sheetEl ? sheetEl.offsetHeight || meta.cssHeight : meta.cssHeight,
+    pdfWidthPt: meta.pdfWidthPt,
+    pdfHeightPt: meta.pdfHeightPt,
+  };
+}
+
 export const PdfPagesViewer: React.FC<PdfPagesViewerProps> = ({
   docId,
   pdfBytes,
@@ -159,99 +203,39 @@ export const PdfPagesViewer: React.FC<PdfPagesViewerProps> = ({
         await waitNextFrame();
         if (cancelled) return;
 
-        // Publish preliminary bounding boxes for all pages immediately so 骑缝章 covers 1..N pages without waiting for 2x HiDPI renders
-        const preliminaryBoxes: RenderedPageBox[] = initialMeta.map((meta, idx) => {
-          const sheetEl = canvasRefs.current.get(meta.pageNumber)?.parentElement;
-          return {
-            pageIndex: idx,
-            left: sheetEl ? sheetEl.offsetLeft : 0,
-            top: sheetEl ? sheetEl.offsetTop : idx * (meta.cssHeight + 24),
-            width: sheetEl ? sheetEl.offsetWidth || meta.cssWidth : meta.cssWidth,
-            height: sheetEl ? sheetEl.offsetHeight || meta.cssHeight : meta.cssHeight,
-            pdfWidthPt: meta.pdfWidthPt,
-            pdfHeightPt: meta.pdfHeightPt,
-          };
-        });
+        // Publish preliminary bounding boxes for all pages immediately so 骑缝章 covers 1..N pages
+        const preliminaryBoxes: RenderedPageBox[] = initialMeta.map((meta, idx) =>
+          measurePageBox(meta, idx, canvasRefs.current.get(meta.pageNumber))
+        );
         onPageBoxesInitializedRef.current?.(preliminaryBoxes);
 
         const collectedAnchors: PdfTextAnchor[] = [];
         const boxes: RenderedPageBox[] = [];
 
-        // 2. Progressive Pass 1 on Page 1: render at fast 1x CSS resolution (4x fewer pixels) for instant first paint
+        // 2. Render Page 1 directly on the visible canvas at HiDPI (same pipeline as pages 2..N, no offscreen copy)
         const canvas1 = canvasRefs.current.get(1);
-        const sheet1 = canvas1?.parentElement;
-        if (canvas1) {
-          const fastViewport = page1.getViewport({ scale: CSS_DPI_SCALE });
-          canvas1.width = Math.max(1, Math.round(fastViewport.width));
-          canvas1.height = Math.max(1, Math.round(fastViewport.height));
-          const ctx1 = canvas1.getContext('2d');
-          if (ctx1) {
-            ctx1.fillStyle = '#ffffff';
-            ctx1.fillRect(0, 0, canvas1.width, canvas1.height);
-            await page1.render({
-              canvas: canvas1,
-              canvasContext: ctx1,
-              viewport: fastViewport,
-            }).promise;
-          }
-        }
-        if (cancelled) return;
-
-        // Paint Page 1 to screen immediately & trigger deferred background work
-        window.dispatchEvent(new Event('signcraft:first-page-rendered'));
-        await waitNextFrame();
-        if (cancelled) return;
-
         const p1TextPromise = page1.getTextContent().catch(() => null);
-
-        // 3. Pass 2 on Page 1: upgrade to crisp 2x HiDPI via offscreen canvas (atomic swap, zero flicker)
         if (canvas1) {
-          const hiViewport = page1.getViewport({ scale: CSS_DPI_SCALE * HI_DPI_BACKING_SCALE });
-          const hiW = Math.max(1, Math.round(hiViewport.width));
-          const hiH = Math.max(1, Math.round(hiViewport.height));
-          const offscreen = document.createElement('canvas');
-          offscreen.width = hiW;
-          offscreen.height = hiH;
-          const offCtx = offscreen.getContext('2d');
-          if (offCtx) {
-            offCtx.fillStyle = '#ffffff';
-            offCtx.fillRect(0, 0, hiW, hiH);
-            await page1.render({
-              canvas: offscreen,
-              canvasContext: offCtx,
-              viewport: hiViewport,
-            }).promise;
-            if (!cancelled && canvasRefs.current.get(1) === canvas1) {
-              canvas1.width = hiW;
-              canvas1.height = hiH;
-              const liveCtx = canvas1.getContext('2d');
-              liveCtx?.drawImage(offscreen, 0, 0);
-            }
-          }
+          await renderPageDirectlyToCanvas(page1, canvas1);
         }
         if (cancelled) return;
 
-        const s1Left = sheet1 ? sheet1.offsetLeft : 0;
-        const s1Top = sheet1 ? sheet1.offsetTop : 0;
-        const s1Width = sheet1 ? sheet1.offsetWidth || p1Meta.cssWidth : p1Meta.cssWidth;
-        const s1Height = sheet1 ? sheet1.offsetHeight || p1Meta.cssHeight : p1Meta.cssHeight;
-        boxes.push({
-          pageIndex: 0,
-          left: s1Left,
-          top: s1Top,
-          width: s1Width,
-          height: s1Height,
-          pdfWidthPt: p1Meta.pdfWidthPt,
-          pdfHeightPt: p1Meta.pdfHeightPt,
-        });
+        window.dispatchEvent(new Event('signcraft:first-page-rendered'));
+
+        const p1Box = measurePageBox(p1Meta, 0, canvas1);
+        const p1TextContent = await p1TextPromise;
+        if (cancelled) return;
+
+        boxes.push(p1Box);
         collectedAnchors.push(
-          ...extractLineAnchors(page1, 0, s1Left, s1Top, await p1TextPromise)
+          ...extractLineAnchors(page1, 0, p1Box.left, p1Box.top, p1TextContent)
         );
 
-        // 4. Resolve Pages 2..N and render each cleanly at 2x HiDPI
+        // 3. Resolve Pages 2..N and check whether any page has different dimensions
         const restPages = await restPagesPromise;
         if (cancelled) return;
 
+        const allPages: pdfjsLib.PDFPageProxy[] = [page1, ...restPages];
         const finalMeta: PageMeta[] = [
           p1Meta,
           ...restPages.map((p, idx) => buildPageMeta(p, idx + 2)),
@@ -261,57 +245,41 @@ export const PdfPagesViewer: React.FC<PdfPagesViewerProps> = ({
             idx > 0 &&
             (m.cssWidth !== initialMeta[idx].cssWidth || m.cssHeight !== initialMeta[idx].cssHeight)
         );
+
+        let startIndex = 1;
         if (hasDifferentDimensions) {
           setPagesMeta(finalMeta);
           await waitNextFrame();
           if (cancelled) return;
+          // Re-render ALL pages starting from Page 1 in case canvases or layout positions changed
+          boxes.length = 0;
+          collectedAnchors.length = 0;
+          startIndex = 0;
+        } else if (canvasRefs.current.get(1) !== canvas1) {
+          // Guard: if Page 1 canvas element was remounted, re-render from Page 1
+          boxes.length = 0;
+          collectedAnchors.length = 0;
+          startIndex = 0;
         }
 
-        for (let i = 1; i < finalMeta.length; i++) {
+        for (let i = startIndex; i < finalMeta.length; i++) {
           if (cancelled) return;
           const meta = finalMeta[i];
-          const page = restPages[i - 1];
+          const page = allPages[i];
           const canvas = canvasRefs.current.get(meta.pageNumber);
-          const sheetEl = canvas?.parentElement;
-          const textPromise = page.getTextContent().catch(() => null);
+          const textPromise =
+            i === 0 ? Promise.resolve(p1TextContent) : page.getTextContent().catch(() => null);
 
           if (canvas) {
-            const renderViewport = page.getViewport({
-              scale: CSS_DPI_SCALE * HI_DPI_BACKING_SCALE,
-            });
-            canvas.width = Math.max(1, Math.round(renderViewport.width));
-            canvas.height = Math.max(1, Math.round(renderViewport.height));
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, canvas.width, canvas.height);
-              await page.render({
-                canvas,
-                canvasContext: ctx,
-                viewport: renderViewport,
-              }).promise;
-            }
+            await renderPageDirectlyToCanvas(page, canvas);
           }
 
           if (cancelled) return;
 
-          const sheetLeft = sheetEl ? sheetEl.offsetLeft : 0;
-          const sheetTop = sheetEl ? sheetEl.offsetTop : i * (meta.cssHeight + 24);
-          const sheetWidth = sheetEl ? sheetEl.offsetWidth || meta.cssWidth : meta.cssWidth;
-          const sheetHeight = sheetEl ? sheetEl.offsetHeight || meta.cssHeight : meta.cssHeight;
-
-          boxes.push({
-            pageIndex: i,
-            left: sheetLeft,
-            top: sheetTop,
-            width: sheetWidth,
-            height: sheetHeight,
-            pdfWidthPt: meta.pdfWidthPt,
-            pdfHeightPt: meta.pdfHeightPt,
-          });
-
+          const box = measurePageBox(meta, i, canvas);
+          boxes.push(box);
           collectedAnchors.push(
-            ...extractLineAnchors(page, i, sheetLeft, sheetTop, await textPromise)
+            ...extractLineAnchors(page, i, box.left, box.top, await textPromise)
           );
         }
 

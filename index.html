@@ -24,46 +24,6 @@
           .catch(function () {
             return null;
           });
-
-        var curDoc = localStorage.getItem('signcraft_current_doc_id') || 'doc-benyun';
-        var sampleId =
-          curDoc === 'doc-001'
-            ? 'doc-001'
-            : curDoc === 'doc-benyun' || curDoc === 'doc-1794308633541'
-              ? 'doc-benyun'
-              : null;
-
-        if (sampleId) {
-          window.__preloadedSamplePdf = {
-            docId: sampleId,
-            promise: fetch('/api/sample-pdf/' + sampleId)
-              .then(function (r) {
-                if (r.status === 204 || r.headers.get('X-Pdf-Engine-Available') === 'false') {
-                  window.__SIGNCRAFT_NO_PDF_ENGINE__ = true;
-                  window.__preloadedSampleDocx = {
-                    docId: sampleId,
-                    promise: fetch('/api/sample-docx/' + sampleId)
-                      .then(function (dr) {
-                        return dr.ok ? dr.arrayBuffer() : null;
-                      })
-                      .catch(function () {
-                        return null;
-                      }),
-                  };
-                  return null;
-                }
-                if (!r.ok) return null;
-                window.__SIGNCRAFT_NO_PDF_ENGINE__ = false;
-                var engine = r.headers.get('X-Conversion-Engine') || 'libreoffice';
-                return r.arrayBuffer().then(function (buf) {
-                  return { bytes: new Uint8Array(buf), engine: engine };
-                });
-              })
-              .catch(function () {
-                return null;
-              }),
-          };
-        }
       } catch (e) {}
     </script>
   </head>
